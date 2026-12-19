@@ -544,7 +544,7 @@ def _looks_remote(value):
     if not isinstance(value, str):
         return True
     stripped = value.strip()
-    if "://" in stripped or stripped.startswith("/") or stripped.startswith("\\"):
+    if "://" in stripped or stripped.startswith("//") or stripped.startswith("\\\\"):
         return True
     return re.match(r"^(?:https?|ftp|sftp|data|file):", stripped, re.IGNORECASE) is not None
 
@@ -561,8 +561,10 @@ def _load_yaml(text):
             raise InputError("invalid or unsafe YAML input.") from None
     try:
         from ruamel.yaml import YAML  # type: ignore
-        loader = YAML(typ="safe")
-        return loader.load(text)
+    except Exception:
+        raise InputError("YAML input requires a safe loader (PyYAML or ruamel.yaml).") from None
+    try:
+        return YAML(typ="safe").load(text)
     except Exception:
         raise InputError("invalid or unsafe YAML input.") from None
 

@@ -14,4 +14,4 @@ Snapshot 2026-12-19. All checks below ran on this checkout; installation in the 
 
 ## Remaining before first activation
 
-Only the supervised session in [operator.md](operator.md): install the reviewed commit, activate orchestra without selecting it as backend, save a policy and read it back in the panel, then select the delegation backend and run one text and one refusal task. No provider call, live-profile test, live Desktop click-through, or CI run has been performed from this workspace yet.
+Only the supervised session in [operator.md](operator.md): install the reviewed commit, activate orchestra without selecting it as backend, save a policy and read it back in the panel, then select the delegation backend and run one text and one refusal task. No provider call, live-profile test, or live Desktop click-through has been performed from this workspace. `.github/workflows/verify.yml` runs Python 3.11/3.14 on Ubuntu and Windows plus Node syntax/test checks on every push; see the repository's Actions tab for run history.

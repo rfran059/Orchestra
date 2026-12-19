@@ -36,6 +36,17 @@ def alias_keys():
     }
 
 
+def yaml_loader_available():
+    """Probe optional YAML loaders without raising when a parent package is absent."""
+    for name in ("yaml", "ruamel.yaml"):
+        try:
+            if importlib.util.find_spec(name) is not None:
+                return True
+        except (ImportError, ModuleNotFoundError, ValueError):
+            continue
+    return False
+
+
 def nested_legacy():
     return {
         "model": {"default": "CANARY_MODEL_SECRET", "provider": "commandcode"},
@@ -445,7 +456,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(synthetic, json.loads(source.read_text(encoding="utf-8")))
 
     def test_yaml_input_flag_uses_safe_loader(self):
-        if importlib.util.find_spec("yaml") is None and importlib.util.find_spec("ruamel.yaml") is None:
+        if not yaml_loader_available():
             self.skipTest("No safe YAML library installed")
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -469,7 +480,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(policy, parse_policy(policy))
 
     def test_yaml_recursive_alias_is_refused_without_writing(self):
-        if importlib.util.find_spec("yaml") is None and importlib.util.find_spec("ruamel.yaml") is None:
+        if not yaml_loader_available():
             self.skipTest("No safe YAML library installed")
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "loop.yaml"
@@ -483,7 +494,7 @@ class CliTests(unittest.TestCase):
             self.assertEqual(before, sorted(p.name for p in source.parent.iterdir()))
 
     def test_yaml_unsafe_tag_is_a_controlled_error_without_echo(self):
-        if importlib.util.find_spec("yaml") is None and importlib.util.find_spec("ruamel.yaml") is None:
+        if not yaml_loader_available():
             self.skipTest("No safe YAML library installed")
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "unsafe.yaml"
@@ -517,7 +528,7 @@ class CliTests(unittest.TestCase):
             self.assertTrue(missing.stderr.strip())
 
             for remote_path in ("https://example.com/config.yaml", "//server/share/config.json",
-                                "\\\\server\\share\\config.json", "\\\\?\\C:\\config.json", "/etc/passwd"):
+                                "\\\\server\\share\\config.json", "\\\\?\\C:\\config.json"):
                 remote = self.run_cli(remote_path)
                 self.assertEqual(2, remote.returncode, remote_path)
                 self.assertEqual("", remote.stdout)
