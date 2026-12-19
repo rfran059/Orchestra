@@ -1,0 +1,8 @@
+name: orchestra
+version: "0.1.0"
+author: rfran059
+description: Bounded Hermes delegation, workflow evidence, and live Desktop policy.
+provides_tools:
+  - orchestra_workflow
+provides_hooks:
+  - pre_tool_call

@@ -1,0 +1,6 @@
+# Orchestrate legacy plugin checkpoint
+
+- **Location:** `$HERMES_HOME/plugins/orchestrate` on this host, last inspected at commits `be90c44`, `bc90be7`, `a09a985` with a heavily dirty tree (about 70 modified and 50 untracked files). It was read-only input; no edits and no installation of it were made from this workspace.
+- **Useful contract:** the existing orchestration config panel provides views into workings, output and active setting changes. Its Desktop bundle exports pages for timeline, routes, overview, budget, judge/routing views; its manifest has a hidden web tab and a host API file. Those views show what an operator wants: effective policy, admissions, health, budget and configuration in one place.
+- **Orchestra adaptation:** it is not copied. Orchestra uses a single panel with overview (effective policy, role chains, aliases, admissions, workflows, runs, events) and settings (bounded controls plus full policy JSON, explicit save/discard/refresh, base-revision CAS and readback verification). The legacy plugin's private and large aggregation/settings modules are not dependencies.
+- **Relation:** this is the local reference for the "view into the workings" requirement. The upstream four repositories supply the stricter evidence and budget rules; Orchestrate supplies the operator-facing control-panel expectation.

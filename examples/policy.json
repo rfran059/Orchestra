@@ -1,0 +1,7 @@
+{
+  "enabled": false,
+  "max_parallel": 4,
+  "max_brief_bytes": 12000,
+  "aliases": {},
+  "roles": {}
+}

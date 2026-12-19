@@ -1,0 +1,7 @@
+# pstack ingestion checkpoint
+
+- **Pinned commit:** `37a77f767cd0a409a746e00bff005f6a9166d218` (`cursor/plugins`, path `pstack/`).
+- **License boundary:** `pstack/LICENSE` is MIT, Copyright (c) 2026 Lauren Tan. The wider `cursor/plugins` repository has no single root license; a license in one plugin folder does not cover the repository. 787 paths under `pstack/`.
+- **Keep:** `principle-prove-it-works` (verify the real artifact; scripted checks beat one-off looks; compilation is not evidence); `create-verification-skill` (project-local Launch, Doctor, Drive, Evidence, Cleanup and feature map; prove end-to-end before handoff); `shipping.md` (only a verifier who did not write the code counts; CI green and bot approval are not behavioural verdicts; after rebase compare `git patch-id` before reusing a verdict); `setup-pstack` (effort budgets bounded to `large—xhigh`, `medium—high`, `small—medium`; only detected model slugs may be written; no role above `xhigh`); `show-me-your-work` (append-only TSV with evidence pointers, not prose; script neutralises spreadsheet formula injection).
+- **Reject or defer:** agent-verdict-only checks without a machine-checked record; escalation rules with no cost-per-extra-solve gate; 22 playbooks, hard-coded model slugs, Cursor-specific hooks, TLA+/Lean statecharts, autonomous landing.
+- **Relation to Orchestra:** its independent-verifier rule and budget cap are adopted conceptually. Orchestra keeps `approve` and `record_check` operator-only, while the workflow store requires exact artifact digest and revision equality.
