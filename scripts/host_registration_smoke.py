@@ -782,9 +782,9 @@ def _exercise(home, isolation, classified, timeline_render, rollback_rehearsal, 
             overview, batch_snapshots = _exercise_classified(client, prefix, db, package_dir, config, confirmed)
             if session_routing:
                 _verify_session_routing(command, config, client, prefix, db)
-                print(f"PASS session-routing admission ({isolation}; master off, default routing on, "
-                      "no_tools bound commit, other chat refused, no fallback, routing-off recheck no debit, reset on)",
-                      flush=True)
+                print(f"PASS session-routing admission ({isolation})", flush=True)
+                print("  Workflow off, routing on by default; text-only bound commit, foreign chat refused, "
+                      "no fallback, routing-off recheck without debit, reset on.", flush=True)
         if timeline_render:
             _render_timeline(home, package_dir / "desktop" / "plugin.js",
                              {**overview, "route_activity": activity.json(), "workflow_queue": {
