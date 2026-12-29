@@ -534,4 +534,3 @@ exact successor candidate before closing C2.
 ## Maintenance
 
 When a capability is implemented or a disposition changes, update its row, recount the summary table, and update `docs/handoff.md` and the atlas anchor if behavior changed. Do not clear a missing-fit row without code, tests, docs, and fresh evidence. Do not add an upstream skill merely because it exists; reject or declare out-of-scope with a reason.
-

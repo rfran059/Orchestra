@@ -1,1 +1,4 @@
 * text=auto eol=lf
+
+# Unified diff context lines carry a leading space, even when the source line is empty.
+docs/patches/*.patch whitespace=-blank-at-eol
