@@ -1,0 +1,2602 @@
+{
+  "policy_cases": [
+    {
+      "name": "full-defaults",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "all-inclusive-bounds",
+      "policy": {
+        "enabled": false,
+        "max_parallel": 12,
+        "max_brief_bytes": 64000,
+        "aliases": {
+          "a": {
+            "provider": "Custom:Local",
+            "model": "org/model:+@-x",
+            "vision": true,
+            "context_tokens": 10000000,
+            "reasoning_effort": "ultra",
+            "enabled": false,
+            "availability": "manual",
+            "request_limit": 1000000,
+            "window_seconds": 2678400
+          },
+          "b": {
+            "provider": "p",
+            "model": "m/b",
+            "vision": false,
+            "context_tokens": 1024,
+            "reasoning_effort": "none",
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 60
+          }
+        },
+        "roles": {
+          "scout": [
+            "a",
+            "b"
+          ],
+          "coder": [
+            "b"
+          ],
+          "thinker": [
+            "a"
+          ],
+          "specialist": [
+            "b"
+          ],
+          "reviewer": [
+            "a",
+            "b"
+          ]
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "48-aliases-allowed",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "a00": {
+            "provider": "p",
+            "model": "m/0",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a01": {
+            "provider": "p",
+            "model": "m/1",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a02": {
+            "provider": "p",
+            "model": "m/2",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a03": {
+            "provider": "p",
+            "model": "m/3",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a04": {
+            "provider": "p",
+            "model": "m/4",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a05": {
+            "provider": "p",
+            "model": "m/5",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a06": {
+            "provider": "p",
+            "model": "m/6",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a07": {
+            "provider": "p",
+            "model": "m/7",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a08": {
+            "provider": "p",
+            "model": "m/8",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a09": {
+            "provider": "p",
+            "model": "m/9",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a10": {
+            "provider": "p",
+            "model": "m/10",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a11": {
+            "provider": "p",
+            "model": "m/11",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a12": {
+            "provider": "p",
+            "model": "m/12",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a13": {
+            "provider": "p",
+            "model": "m/13",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a14": {
+            "provider": "p",
+            "model": "m/14",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a15": {
+            "provider": "p",
+            "model": "m/15",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a16": {
+            "provider": "p",
+            "model": "m/16",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a17": {
+            "provider": "p",
+            "model": "m/17",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a18": {
+            "provider": "p",
+            "model": "m/18",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a19": {
+            "provider": "p",
+            "model": "m/19",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a20": {
+            "provider": "p",
+            "model": "m/20",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a21": {
+            "provider": "p",
+            "model": "m/21",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a22": {
+            "provider": "p",
+            "model": "m/22",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a23": {
+            "provider": "p",
+            "model": "m/23",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a24": {
+            "provider": "p",
+            "model": "m/24",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a25": {
+            "provider": "p",
+            "model": "m/25",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a26": {
+            "provider": "p",
+            "model": "m/26",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a27": {
+            "provider": "p",
+            "model": "m/27",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a28": {
+            "provider": "p",
+            "model": "m/28",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a29": {
+            "provider": "p",
+            "model": "m/29",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a30": {
+            "provider": "p",
+            "model": "m/30",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a31": {
+            "provider": "p",
+            "model": "m/31",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a32": {
+            "provider": "p",
+            "model": "m/32",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a33": {
+            "provider": "p",
+            "model": "m/33",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a34": {
+            "provider": "p",
+            "model": "m/34",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a35": {
+            "provider": "p",
+            "model": "m/35",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a36": {
+            "provider": "p",
+            "model": "m/36",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a37": {
+            "provider": "p",
+            "model": "m/37",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a38": {
+            "provider": "p",
+            "model": "m/38",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a39": {
+            "provider": "p",
+            "model": "m/39",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a40": {
+            "provider": "p",
+            "model": "m/40",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a41": {
+            "provider": "p",
+            "model": "m/41",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a42": {
+            "provider": "p",
+            "model": "m/42",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a43": {
+            "provider": "p",
+            "model": "m/43",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a44": {
+            "provider": "p",
+            "model": "m/44",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a45": {
+            "provider": "p",
+            "model": "m/45",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a46": {
+            "provider": "p",
+            "model": "m/46",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a47": {
+            "provider": "p",
+            "model": "m/47",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "a00",
+            "a01",
+            "a02",
+            "a03"
+          ]
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "empty-collections",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {},
+        "roles": {}
+      },
+      "valid": true
+    },
+    {
+      "name": "alias-name-and-model-length-boundaries",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+            "provider": "pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+            "model": "maaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          ]
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "multi-slash-model",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "a/b/c",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": true
+    },
+    {
+      "name": "top-not-object-list",
+      "policy": [],
+      "valid": false
+    },
+    {
+      "name": "top-not-object-string",
+      "policy": "policy",
+      "valid": false
+    },
+    {
+      "name": "top-not-object-null",
+      "policy": null,
+      "valid": false
+    },
+    {
+      "name": "top-extra-key",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        },
+        "extra": true
+      },
+      "valid": false
+    },
+    {
+      "name": "max-parallel-zero",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 0,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "max-parallel-over",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 13,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "max-parallel-bool",
+      "policy": {
+        "enabled": true,
+        "max_parallel": true,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "max-parallel-string",
+      "policy": {
+        "enabled": true,
+        "max_parallel": "4",
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "max-brief-under",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 1023,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "max-brief-over",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 64001,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "max-brief-bool",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": true,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "aliases-not-object",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": [],
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "aliases-not-object-null",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": null,
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "49-aliases-refused",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "a00": {
+            "provider": "p",
+            "model": "m/0",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a01": {
+            "provider": "p",
+            "model": "m/1",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a02": {
+            "provider": "p",
+            "model": "m/2",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a03": {
+            "provider": "p",
+            "model": "m/3",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a04": {
+            "provider": "p",
+            "model": "m/4",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a05": {
+            "provider": "p",
+            "model": "m/5",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a06": {
+            "provider": "p",
+            "model": "m/6",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a07": {
+            "provider": "p",
+            "model": "m/7",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a08": {
+            "provider": "p",
+            "model": "m/8",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a09": {
+            "provider": "p",
+            "model": "m/9",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a10": {
+            "provider": "p",
+            "model": "m/10",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a11": {
+            "provider": "p",
+            "model": "m/11",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a12": {
+            "provider": "p",
+            "model": "m/12",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a13": {
+            "provider": "p",
+            "model": "m/13",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a14": {
+            "provider": "p",
+            "model": "m/14",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a15": {
+            "provider": "p",
+            "model": "m/15",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a16": {
+            "provider": "p",
+            "model": "m/16",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a17": {
+            "provider": "p",
+            "model": "m/17",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a18": {
+            "provider": "p",
+            "model": "m/18",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a19": {
+            "provider": "p",
+            "model": "m/19",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a20": {
+            "provider": "p",
+            "model": "m/20",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a21": {
+            "provider": "p",
+            "model": "m/21",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a22": {
+            "provider": "p",
+            "model": "m/22",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a23": {
+            "provider": "p",
+            "model": "m/23",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a24": {
+            "provider": "p",
+            "model": "m/24",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a25": {
+            "provider": "p",
+            "model": "m/25",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a26": {
+            "provider": "p",
+            "model": "m/26",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a27": {
+            "provider": "p",
+            "model": "m/27",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a28": {
+            "provider": "p",
+            "model": "m/28",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a29": {
+            "provider": "p",
+            "model": "m/29",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a30": {
+            "provider": "p",
+            "model": "m/30",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a31": {
+            "provider": "p",
+            "model": "m/31",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a32": {
+            "provider": "p",
+            "model": "m/32",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a33": {
+            "provider": "p",
+            "model": "m/33",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a34": {
+            "provider": "p",
+            "model": "m/34",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a35": {
+            "provider": "p",
+            "model": "m/35",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a36": {
+            "provider": "p",
+            "model": "m/36",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a37": {
+            "provider": "p",
+            "model": "m/37",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a38": {
+            "provider": "p",
+            "model": "m/38",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a39": {
+            "provider": "p",
+            "model": "m/39",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a40": {
+            "provider": "p",
+            "model": "m/40",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a41": {
+            "provider": "p",
+            "model": "m/41",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a42": {
+            "provider": "p",
+            "model": "m/42",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a43": {
+            "provider": "p",
+            "model": "m/43",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a44": {
+            "provider": "p",
+            "model": "m/44",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a45": {
+            "provider": "p",
+            "model": "m/45",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a46": {
+            "provider": "p",
+            "model": "m/46",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a47": {
+            "provider": "p",
+            "model": "m/47",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "a48": {
+            "provider": "p",
+            "model": "m/48",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-extra-key",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400,
+            "base_url": "http://x"
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-name-invalid-uppercase",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "Fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {}
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-name-too-long",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {}
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-name-starts-digit",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "1fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {}
+      },
+      "valid": false
+    },
+    {
+      "name": "duplicate-identity-casefold-provider",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "copy": {
+            "provider": "P",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {}
+      },
+      "valid": false
+    },
+    {
+      "name": "provider-reserved-auto",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "auto",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "provider-reserved-inherit",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "INHERIT",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "provider-url",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "https://example.invalid",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "provider-file-with-slashes",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "file://x",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "provider-drive",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "C:/models",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "provider-leading-slash",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "/models",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "provider-secret",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "sk-proj-abc",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "provider-too-long",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "model-reserved-default",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "default",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "model-url",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "https://example.invalid/v1",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "model-secret",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "ghp_aaaaaaaaaaaaaaaaaaaa",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "model-too-long",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "maaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "model-leading-backslash",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "\\server",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-context-under",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 1023,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-context-over",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 10000001,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-context-bool",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": true,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-effort-invalid",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": "extreme",
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-effort-bool",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": true,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-availability-invalid",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "auto",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-enabled-string",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": "true",
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-enabled-int",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": 1,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-vision-string",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": "true",
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-request-under",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": -1,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-request-over",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 1000001,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-window-under",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 59
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "alias-window-over",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 2678401
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "roles-not-object",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": []
+      },
+      "valid": false
+    },
+    {
+      "name": "roles-unknown-key",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "worker": [
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "roles-empty-chain",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": []
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "roles-chain-too-long",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "a": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "b": {
+            "provider": "p",
+            "model": "m/b",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "c": {
+            "provider": "p",
+            "model": "m/c",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "d": {
+            "provider": "p",
+            "model": "m/d",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          },
+          "e": {
+            "provider": "p",
+            "model": "m/e",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "a",
+            "b",
+            "c",
+            "d",
+            "e"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "roles-duplicate-alias",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast",
+            "fast"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "roles-unknown-alias",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "missing"
+          ]
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "roles-chain-not-list-string",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "p",
+            "model": "m/a",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": "fast"
+        }
+      },
+      "valid": false
+    },
+    {
+      "name": "namespaced-legacy-identifiers",
+      "policy": {
+        "enabled": true,
+        "max_parallel": 4,
+        "max_brief_bytes": 12000,
+        "aliases": {
+          "fast": {
+            "provider": "file:x",
+            "model": "data:tag",
+            "vision": false,
+            "context_tokens": 32768,
+            "reasoning_effort": null,
+            "enabled": true,
+            "availability": "configured",
+            "request_limit": 0,
+            "window_seconds": 86400
+          }
+        },
+        "roles": {
+          "scout": [
+            "fast"
+          ]
+        }
+      },
+      "valid": true
+    }
+  ]
+}

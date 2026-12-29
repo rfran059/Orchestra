@@ -1,0 +1,21 @@
+{
+  "enabled": false,
+  "max_parallel": 4,
+  "max_brief_bytes": 12000,
+  "aliases": {
+    "primary": {
+      "provider": "example-provider",
+      "model": "example-primary-model",
+      "vision": false,
+      "context_tokens": 32768,
+      "reasoning_effort": null,
+      "enabled": true,
+      "availability": "configured",
+      "request_limit": 0,
+      "window_seconds": 86400
+    }
+  },
+  "roles": {
+    "scout": ["primary"]
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "schema": "orchestra.route-check.v1",
+  "batches": [
+    {"id": "bounded-burst", "rows": [
+      {"scenario": {"brief_bytes": 100}, "expect": {"reason": "configured", "selected": {
+        "alias": "primary", "provider": "custom:fixture-a", "model": "Fixture-A", "reasoning_effort": "low"
+      }}},
+      {"scenario": {"brief_bytes": 100}, "expect": {"reason": "fallback", "selected": {
+        "alias": "backup", "provider": "custom:fixture-b", "model": "Fixture-B", "reasoning_effort": null
+      }}},
+      {"scenario": {"brief_bytes": 100, "alias": "primary"},
+       "expect": {"reason": "no_eligible_route", "selected": null}}
+    ]},
+    {"id": "vision", "rows": [
+      {"scenario": {"brief_bytes": 100, "vision_required": true}, "expect": {"reason": "fallback", "selected": {
+        "alias": "backup", "provider": "custom:fixture-b", "model": "Fixture-B", "reasoning_effort": null
+      }}}
+    ]}
+  ]
+}

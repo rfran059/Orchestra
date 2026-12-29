@@ -1,0 +1,8 @@
+{
+  "name": "orchestra-react-test-fixture",
+  "private": true,
+  "devDependencies": {
+    "react": "19.2.9",
+    "react-dom": "19.2.9"
+  }
+}

@@ -1,0 +1,2137 @@
+diff --git a/agent/agent_init.py b/agent/agent_init.py
+index 500708a..41fdc16 100644
+--- a/agent/agent_init.py
++++ b/agent/agent_init.py
+@@ -965,7 +965,7 @@ def _client_kwargs_from_routed(client, timeout) -> dict[str, Any]:
+     return kwargs
+ 
+ 
+-def _load_tools(agent, enabled_toolsets, disabled_toolsets):
++def _load_tools(agent, enabled_toolsets, disabled_toolsets, worker_authority=None):
+     # A feature that left core (Home Assistant) is installed once per process before discovery, so its tools
+     # are in this snapshot; outcomes wait for a turn someone sees (deliver_kept_startup_notices), maybe not ours.
+     from hermes_cli.left_core_migration import recover_at_startup
+@@ -990,8 +990,14 @@ def _load_tools(agent, enabled_toolsets, disabled_toolsets):
+         disabled_toolsets, getattr(agent, "platform", None), oneshot=agent_is_oneshot(agent))  # pin restore reads both
+     agent.disabled_toolsets = disabled_toolsets  # so the tool_search bridge and delegate children drop them too
+     agent._tool_snapshot_selection = tool_selection_key(enabled_toolsets, disabled_toolsets)  # tools[] freeze gate
+-    agent.tools = agent_tool_surface(agent, tool_schemas.get_tool_definitions(
+-        enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets, quiet_mode=agent.quiet_mode) or [])
++    tools = tool_schemas.get_tool_definitions(
++        enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets, quiet_mode=agent.quiet_mode) or []
++    if worker_authority is not None:
++        from agent.subagents.worker_authority import WorkerAuthority
++        if type(worker_authority) is not WorkerAuthority:
++            raise ValueError("Worker execution profile requires a host-sealed authority.")
++        tools = [tool for tool in tools if worker_authority.tool_allowed(tool["function"]["name"])]
++    agent.tools = agent_tool_surface(agent, tools)
+     agent.valid_tool_names = {tool["function"]["name"] for tool in agent.tools} if agent.tools else set()
+     # Kanban guidance is session-static for the dispatcher-owned worker only. Profiles may
+     # expose kanban_show interactively, and children/cron runs inherit the env var, without
+@@ -2024,6 +2030,7 @@ def init_agent(
+     requested_provider: str | None = None, capabilities: Optional[dict[str, bool]] = None, cwd: Optional[str] = None,
+     side_agent: bool = False, memory_manager=None, memory_agent_context: str | None = None,
+     tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
++    worker_authority=None,
+ ):
+     from agent.safe_worker_policy import safe_worker_enabled
+ 
+@@ -2039,6 +2046,7 @@ def init_agent(
+         setattr(agent, _name, _params[_name])
+     for _name in _GATEWAY_IDENTITY_PARAMS:
+         setattr(agent, f"_{_name}", _params[_name])
++    agent._worker_authority = worker_authority
+     agent.session_cwd = cwd or None
+     # Shared iteration budget: parent creates, children inherit.
+     agent.iteration_budget = iteration_budget or IterationBudget(max_iterations)
+@@ -2100,7 +2108,7 @@ def init_agent(
+     _set_defaults(agent, _STREAM_STATE)
+     _build_client(agent, api_key, base_url, fallback_model)
+     _init_fallback_chain(agent, fallback_model)
+-    _load_tools(agent, enabled_toolsets, disabled_toolsets)
++    _load_tools(agent, enabled_toolsets, disabled_toolsets, worker_authority)
+     persistence = persistence if persistence is not None else stand_in_interface(session_db)
+     _init_session_state(
+         agent, session_id, session_db, parent_session_id, reasoning_config, max_tokens,
+diff --git a/agent/delegation_provider.py b/agent/delegation_provider.py
+index 31bc1da..29ddde8 100644
+--- a/agent/delegation_provider.py
++++ b/agent/delegation_provider.py
+@@ -58,13 +58,14 @@ from agent.provider_base import ProviderBase
+ RESERVED_TASK_PARAMETERS = frozenset({
+     "goal", "context", "index", "output_schema", "images", "group", "role", "toolsets",
+     "acp_command", "acp_args", "provider", "model", "base_url", "api_key", "api_mode",
++    "execution_profile", "execution_root", "execution_authorized", "worker_authority", "_worker_authority",
+ })
+ 
+ #: Keys a route may carry; anything else in a provider's answer is ignored.
+ ROUTE_KEYS = frozenset({
+     "model", "provider", "base_url", "api_key", "api_mode", "request_overrides",
+     "reasoning_effort", "service_tier", "fallback_providers", "profile", "label", "instructions", "toolsets",
+-    "allow_continuation",
++    "allow_continuation", "execution_profile", "execution_root", "execution_authorized",
+ })
+ 
+ 
+diff --git a/agent/subagents/routes.py b/agent/subagents/routes.py
+index 57b1b8d..50e3d90 100644
+--- a/agent/subagents/routes.py
++++ b/agent/subagents/routes.py
+@@ -33,6 +33,9 @@ logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with th
+ _PARAM_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+ _BOUND_ALIAS_RE = re.compile(r"[a-z][a-z0-9_-]{0,47}")
+ _BOUND_PROPOSAL_FIELDS = ("revision", "role", "alias", "selector", "model", "reasoning_effort")
++#: Bound proposals may carry host-validated read-only execution scope. They are
++#: optional so an operator can explicitly enable legacy unscoped compatibility.
++_BOUND_OPTIONAL_FIELDS = frozenset({"execution_profile", "execution_root"})
+ _ORCHESTRA_SESSION_ID = "_orchestra_session_id"
+ 
+ #: Host capability marker: this host supplies trusted session scope to opted-in providers.
+@@ -60,13 +63,21 @@ class TaskRoute:
+     instructions: Optional[str] = None
+     toolsets: Optional[list[str]] = None
+     allow_continuation: bool = True
++    execution_profile: Optional[str] = None
++    execution_root: Optional[str] = None
++    execution_authorized: bool = False
++    # True only on an explicit legacy-unscoped bound route: no worker scope is
++    # applied and the child inherits the parent surface (never called scoped).
++    legacy_unscoped: bool = False
++    worker_authority: Any = field(default=None, repr=False, compare=False)
+     bound_start: Optional[BoundChildStart] = field(default=None, repr=False, compare=False)
+ 
+     def report(self) -> Optional[dict[str, Any]]:
+         """The ``route`` a backend-routed task's result carries (None for the default backend's unlabelled route)."""
+         if self.backend == "default" and not self.label:
+             return None
+-        return {"backend": self.backend, **({"label": self.label} if self.label else {})}
++        return {"backend": self.backend, **({"label": self.label} if self.label else {}),
++                **({"execution_profile": self.execution_profile} if self.execution_profile else {})}
+ 
+     def refused_entry(self, index: int) -> dict[str, Any]:
+         """Result entry for a task this route refused: no child was built for it."""
+@@ -264,14 +275,18 @@ def _with_inherited_fallback(route: dict[str, Any], config: Mapping[str, Any]) -
+ 
+ def _resolve_route(route: dict[str, Any], parent_agent: Any, backend: str) -> TaskRoute:
+     if route.get("profile"):
++        _route_worker_profile(route)
+         return replace(_profile_route(_profile_home(route["profile"])), backend=backend)
+     instructions, toolsets = _route_persona(route)
++    execution_profile, execution_root, execution_authorized = _route_worker_profile(route)
+     creds = _resolve_delegation_credentials(route, parent_agent)
+     if route.get("service_tier") not in (None, ""):
+         from agent.subagents.tuning import task_service_tier
+         creds = {**creds, **task_service_tier(str(route["service_tier"]), creds, parent_agent)}
+     return TaskRoute(creds, route, route.get("reasoning_effort"), None, None, backend,
+-                     instructions=instructions, toolsets=toolsets)
++                     instructions=instructions, toolsets=toolsets,
++                     execution_profile=execution_profile, execution_root=execution_root,
++                     execution_authorized=execution_authorized)
+ 
+ 
+ def _route_persona(route: Mapping[str, Any]) -> tuple[Optional[str], Optional[list[str]]]:
+@@ -287,12 +302,40 @@ def _route_persona(route: Mapping[str, Any]) -> tuple[Optional[str], Optional[li
+         ([t.strip() for t in toolsets] if toolsets else None)
+ 
+ 
++def _route_worker_profile(route: Mapping[str, Any]) -> tuple[Optional[str], Optional[str], bool]:
++    """A route's host-sealed execution profile fields, shape-checked.
++
++    These are route keys returned by the delegation provider, never model task
++    fields (the names are reserved above). A malformed value refuses the task:
++    silently running with inherited parent tools would widen worker access.
++    """
++    profile = route.get("execution_profile")
++    root = route.get("execution_root")
++    authorized = route.get("execution_authorized", False)
++    if profile is None:
++        if root is not None or authorized not in (None, False):
++            raise DelegationRouteError("this route's 'execution_root'/'execution_authorized' require an 'execution_profile'.")
++        return None, None, False
++    if not isinstance(profile, str) or not profile.strip():
++        raise DelegationRouteError("this route's 'execution_profile' must be a non-empty string.")
++    if root is not None and not isinstance(root, str):
++        raise DelegationRouteError("this route's 'execution_root' must be a string path.")
++    if type(authorized) is not bool:
++        raise DelegationRouteError("this route's 'execution_authorized' must be a boolean.")
++    if route.get("toolsets"):
++        raise DelegationRouteError("this route cannot combine 'execution_profile' with 'toolsets'.")
++    if route.get("profile"):
++        raise DelegationRouteError("this route cannot combine 'execution_profile' with a profile route.")
++    return profile.strip(), root, authorized
++
++
+ def _route_to_task_route(route: dict[str, Any], parent_agent: Any, cache: dict[str, TaskRoute],
+                          config: Optional[Mapping[str, Any]] = None, backend: str = "default") -> TaskRoute:
+     label = route.get("label") if isinstance(route.get("label"), str) else None
+     route = _with_inherited_fallback(route, config or {})
+     if not route.get("profile"):
+         _route_persona(route)  # a malformed cap refuses its task before it can reach (or break) the cache key
++    _route_worker_profile(route)
+     # The label is display-only: two labels on one route (or one profile) resolve once.
+     key = json.dumps({k: v for k, v in route.items() if k != "label"}, sort_keys=True, default=str)
+     if key not in cache:
+@@ -353,6 +396,31 @@ def _supports_session_routing(provider: Any) -> bool:
+     return callable(getattr(type(provider), "session_routing_v1", None))
+ 
+ 
++def _supports_worker_authority(provider: Any) -> bool:
++    """Opt-in marker for bound providers whose proposals must carry a profile."""
++    marker = getattr(type(provider), "worker_authority_v1", None)
++    return marker is True or callable(marker)
++
++
++def _worker_profile_required(provider: Any, config: Mapping[str, Any], backend: str) -> bool:
++    """Whether a bound proposal without an execution profile must be refused.
++
++    A scoped provider (one declaring ``worker_authority_v1``) always requires
++    it. Other providers require it unless the operator explicitly selected
++    legacy unscoped compatibility for that backend block.
++    """
++    entry = None
++    backends = config.get("backends")
++    if isinstance(backends, Mapping):
++        entry = backends.get(backend)
++    legacy = entry.get("legacy_unscoped_bound") if isinstance(entry, Mapping) else None
++    if legacy is not None and type(legacy) is not bool:
++        raise DelegationRouteError("delegation.backends.<name>.legacy_unscoped_bound must be a boolean.")
++    if _supports_worker_authority(provider):
++        return True
++    return legacy is not True
++
++
+ def _trusted_session_id(parent_agent: Any) -> Optional[str]:
+     """Only the host-owned parent session id is trusted, never a model-supplied field."""
+     value = getattr(parent_agent, "session_id", None)
+@@ -434,7 +502,7 @@ def _bound_operations(provider):
+ 
+ 
+ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False,
+-                      session_routing=False, session_id=None):
++                      session_routing=False, session_id=None, require_worker_profile=True):
+     from uuid import uuid4
+ 
+     from hermes_cli.runtime_provider import load_config
+@@ -459,7 +527,12 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False,
+     keys = set(document) if document is not None else set()
+     orchestra = backend == "orchestra"
+     optional = {"parallel", "provider_guard"} if orchestra else set()
+-    if not required <= keys <= required | optional:
++    allowed = required | optional | _BOUND_OPTIONAL_FIELDS
++    if document is not None and "execution_authorized" in document:
++        raise DelegationRouteError(
++            "Invalid bound-start proposal: 'execution_authorized' is not accepted; implementation "
++            "authorization cannot come from a provider boolean.")
++    if document is None or not (required <= keys <= allowed):
+         raise DelegationRouteError("Invalid bound-start proposal from the delegation backend.")
+     has_slots = "parallel" in keys
+     revision, role, alias, selector, model, effort = (document[k] for k in _BOUND_PROPOSAL_FIELDS)
+@@ -483,6 +556,40 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False,
+             raise DelegationRouteError("Invalid Orchestra provider guard in bound-start proposal.")
+         provider_guard = ProviderGuard(check, limit)
+         document["provider_guard"] = {"check_availability": check, "limit": limit}
++    execution_profile = document.get("execution_profile")
++    execution_root = document.get("execution_root")
++    if execution_profile is None:
++        if execution_root is not None:
++            raise DelegationRouteError(
++                "Invalid bound-start proposal: 'execution_root' requires 'execution_profile'.")
++        if require_worker_profile:
++            raise DelegationRouteError(
++                "Invalid bound-start proposal: missing 'execution_profile'; no worker was started and "
++                "parent tools were not inherited.")
++        legacy_unscoped = True
++        execution_root = None
++    else:
++        if not isinstance(execution_profile, str) or not execution_profile.strip():
++            raise DelegationRouteError(
++                "Invalid bound-start proposal: 'execution_profile' must be a non-empty string.")
++        execution_profile = execution_profile.strip()
++        from agent.subagents.worker_authority import BOUND_PROFILES
++        if execution_profile not in BOUND_PROFILES:
++            raise DelegationRouteError(
++                f"Invalid bound-start proposal: unsupported execution_profile {execution_profile!r}; "
++                "supported bound profiles are web and repo_read.")
++        if execution_profile == "repo_read":
++            if not isinstance(execution_root, str) or not execution_root.strip():
++                raise DelegationRouteError(
++                    "Invalid bound-start proposal: 'repo_read' requires a string 'execution_root'.")
++        elif execution_root is not None:
++            raise DelegationRouteError(
++                "Invalid bound-start proposal: 'execution_root' is only allowed with 'repo_read'.")
++        legacy_unscoped = False
++    if "execution_profile" in document:
++        document["execution_profile"] = execution_profile
++    if document.get("execution_root") is None:
++        document.pop("execution_root", None)
+     if lookup(selector) != {"status": "named", "selector": selector}:
+         raise DelegationRouteError("Bound child requires a proven named declaration.")
+     commit_document = {**document, _ORCHESTRA_SESSION_ID: session_id} if session_routing else document
+@@ -562,6 +669,8 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False,
+ 
+     return TaskRoute({"provider": "custom", "model": model}, {}, reasoning_effort=effort, label=alias,
+                      backend=backend, allow_continuation=False,
++                     execution_profile=execution_profile, execution_root=execution_root,
++                     execution_authorized=False, legacy_unscoped=legacy_unscoped,
+                      bound_start=BoundChildStart(binding, commit, observer, resident_endpoint=resident_endpoint,
+                                                 alias_parallel=parallel, orchestra=orchestra,
+                                                 provider_guard=provider_guard))
+@@ -610,6 +719,7 @@ def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, An
+             raise DelegationRouteError(CONTINUATION_DENIED)
+         invoke_bound = _bound_operations(provider) if bound else None
+         observe = bound and config["backends"][backend].get("observe_bound_child_outcomes") is True
++        require_worker_profile = _worker_profile_required(provider, config, backend) if bound else False
+     except DelegationRouteError as exc:
+         return [], str(exc)
+     declared = _declared_parameters(provider, {} if bound else config)
+@@ -627,8 +737,22 @@ def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, An
+                     payload = _task_payload(provider, declared, i, task, {}, bound=True)
+                     if session_routing:
+                         payload[_ORCHESTRA_SESSION_ID] = session_id
+-                    routes.append(_bound_task_route(backend, invoke_bound, payload, lookup, observe=observe,
+-                                                    session_routing=session_routing, session_id=session_id))
++                    bound_route = _bound_task_route(
++                        backend, invoke_bound, payload, lookup, observe=observe,
++                        session_routing=session_routing, session_id=session_id,
++                        require_worker_profile=require_worker_profile,
++                    )
++                    if bound_route.execution_profile:
++                        from agent.subagents.worker_authority import WorkerAuthorityError, resolve_worker_authority
++                        try:
++                            authority = resolve_worker_authority(
++                                bound_route.execution_profile, bound_route.execution_root,
++                                False, parent_agent, bound=True,
++                            )
++                        except WorkerAuthorityError as exc:
++                            raise DelegationRouteError(f"Task {i}: {exc}") from exc
++                        bound_route = replace(bound_route, worker_authority=authority)
++                    routes.append(bound_route)
+                     continue
+                 route = _route_one(provider, declared, i, task, config, lookup,
+                                    session_routing=session_routing, session_id=session_id)
+@@ -639,6 +763,16 @@ def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, An
+                     from agent.subagents.toolsets import route_cap_error
+                     if cap_error := route_cap_error(parent_agent, task_route.toolsets):
+                         raise DelegationRouteError(f"Task {i}: {cap_error}")
++                if task_route.execution_profile:
++                    from agent.subagents.worker_authority import WorkerAuthorityError, resolve_worker_authority
++                    try:
++                        authority = resolve_worker_authority(
++                            task_route.execution_profile, task_route.execution_root,
++                            task_route.execution_authorized, parent_agent,
++                        )
++                    except WorkerAuthorityError as exc:
++                        raise DelegationRouteError(f"Task {i}: {exc}") from exc
++                    task_route = replace(task_route, worker_authority=authority)
+                 routes.append(replace(task_route, request=request))
+             except ValueError as exc:  # DelegationRouteError, the credential resolver's and the tier check's refusals
+                 routes.append(TaskRoute({}, {}, backend=provider.name, error=str(exc)))
+diff --git a/agent/subagents/spawn.py b/agent/subagents/spawn.py
+index 8809076..2af8594 100644
+--- a/agent/subagents/spawn.py
++++ b/agent/subagents/spawn.py
+@@ -61,6 +61,7 @@ from agent.subagents.toolsets import (
+ from agent.subagents.results import (
+     _apply_summary_budget, _build_child_preserving_parent_tools, _run_child_lifecycle, _summarize_tool_arguments,
+ )
++from agent.subagents.worker_authority import WorkerAuthority, worker_toolset_names
+ from tools.registry import tool_error
+ 
+ _ROLES = frozenset({"leaf", "orchestrator"})
+@@ -235,6 +236,7 @@ def _build_child_agent(
+     override_service_tier: Optional[str] = None,  # a route's checked speed tier (agent/subagents/tuning.py)
+     route_instructions: Optional[str] = None,  # a route's standing instructions (system prompt addendum)
+     route_toolsets: Optional[list[str]] = None,  # a route's toolset cap, used when no explicit toolsets are given
++    worker_authority: Optional[WorkerAuthority] = None,  # host-sealed execution profile (SC5)
+     # action='continue' rebuilds a finished child under its own id and session (agent/subagents/continuation.py).
+     subagent_id: Optional[str] = None,
+     session_id: Optional[str] = None,
+@@ -265,11 +267,21 @@ def _build_child_agent(
+     # depth budget remains below max_spawn_depth. The `role` arg is ignored.
+     child_depth = getattr(parent_agent, "_delegate_depth", 0) + 1
+     max_spawn = _get_max_spawn_depth()
++    execution_toolsets = route_toolsets
++    if worker_authority is not None:
++        if type(worker_authority) is not WorkerAuthority:
++            raise ValueError("Worker execution profile requires a host-sealed authority.")
++        profile_toolsets = list(worker_toolset_names(worker_authority.profile))
++        # A continued child carries its saved toolsets (its own), which must be exactly the profile's.
++        for supplied in (toolsets, route_toolsets):
++            if supplied is not None and set(supplied) != set(profile_toolsets):
++                raise ValueError("Worker execution profile cannot be combined with unrelated toolsets.")
++        execution_toolsets = toolsets or route_toolsets or profile_toolsets
+     # A route's toolset cap is the whole tool list its author wrote: it promotes to orchestrator only when it names
+     # the delegation toolset itself. A continued child's saved toolsets (the only other explicit list) carry
+     # delegation exactly when it was an orchestrator, so the same rule keeps a capped leaf a leaf on continue.
+     # route_cap_error judges a cap with the same rule (agent/subagents/toolsets.py::child_role).
+-    effective_role = child_role(toolsets or route_toolsets, orchestrator_enabled=_get_orchestrator_enabled(),
++    effective_role = child_role(toolsets or execution_toolsets, orchestrator_enabled=_get_orchestrator_enabled(),
+                                 child_depth=child_depth, max_spawn=max_spawn)
+ 
+     # One subagent_id shared by the progress callback, spawn_requested event and
+@@ -284,7 +296,7 @@ def _build_child_agent(
+     # A route's cap applies to a fresh spawn; a continued child keeps its own resolved toolsets. An empty cap was
+     # already refused per task in resolve_task_routes (route_cap_error).
+     child_toolsets, child_disabled_toolsets = _resolve_child_toolsets(
+-        parent_agent, toolsets or route_toolsets, effective_role)
++        parent_agent, toolsets or execution_toolsets, effective_role)
+     child_prompt = _build_child_system_prompt(
+         workspace_path=_resolve_workspace_hint(parent_agent), role=effective_role,
+         max_spawn_depth=max_spawn, child_depth=child_depth,
+@@ -349,6 +361,7 @@ def _build_child_agent(
+                 child = AIAgent(
+                     **rt, max_iterations=max_iterations, prefill_messages=getattr(parent_agent, "prefill_messages", None),
+                     enabled_toolsets=child_toolsets, disabled_toolsets=child_disabled_toolsets, quiet_mode=True,
++                    worker_authority=worker_authority,
+                     ephemeral_system_prompt=child_prompt, log_prefix=f"[subagent-{task_index}]", platform="subagent",
+                     side_agent=True,
+                     skip_context_files=True, skip_memory=not child_checkpoint_required,
+@@ -565,11 +578,13 @@ def _credential_overrides(creds: dict[str, Any], routing_cfg: dict[str, Any]) ->
+ def _route_overrides(route: Any) -> dict[str, Any]:
+     """``_build_child_agent`` kwargs for one task route (``agent.subagents.routes.TaskRoute``)."""
+     if (gate := getattr(route, "bound_start", None)) is not None:
+-        return {"bound_start": gate, "override_reasoning_effort": route.reasoning_effort}
++        return {"bound_start": gate, "override_reasoning_effort": route.reasoning_effort,
++                "worker_authority": getattr(route, "worker_authority", None)}
+     return {
+         **_credential_overrides(route.creds, route.routing_cfg),
+         "override_reasoning_effort": route.reasoning_effort, "profile_home": route.profile_home,
+         "route_instructions": getattr(route, "instructions", None), "route_toolsets": getattr(route, "toolsets", None),
++        "worker_authority": getattr(route, "worker_authority", None),
+     }
+ 
+ 
+diff --git a/agent/subagents/worker_authority.py b/agent/subagents/worker_authority.py
+new file mode 100644
+index 0000000..8e0f505
+--- /dev/null
++++ b/agent/subagents/worker_authority.py
+@@ -0,0 +1,431 @@
++"""Host-owned execution profiles for delegated workers (SC5).
++
++A worker's execution profile is separate from the model alias: the active
++delegation provider returns ``execution_profile`` on its route, the host
++confirms the exact tools exist on the parent's real surface, and seals an
++immutable :class:`WorkerAuthority` at launch. The child only receives that
++profile's tools and the file tools enforce the authorized root at the tool
++boundary (including symlink and traversal escapes).
++
++Profiles:
++* ``web`` - public ``web_search`` / ``web_extract`` only.
++* ``repo_read`` - root-confined ``read_file`` / ``search_files`` only.
++* ``implementation`` - root-confined read/write/patch file tools, only when
++  two host conditions hold: the route asks for it and an independent host
++  operator authorization binding covers the exact root. A provider-supplied
++  boolean is never authorization on its own, and bound-start does not expose
++  this profile.
++
++A provider-issued root is a request, not authority: the host accepts it only
++when its real path is inside the parent session's authoritative workspace or
++a project folder registered in the host per-profile Desktop Projects store.
++Filesystem roots, links/junctions and Hermes home/profile paths are refused.
++
++This module owns the host boundary, not plugin policy; unsupported profiles
++fail closed instead of inheriting the parent's tools.
++"""
++from __future__ import annotations
++
++import contextlib
++import contextvars
++import os
++import stat
++import threading
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any, Iterator, Mapping, Optional
++
++#: Capability marker: this host ships sealed worker execution profiles.
++WORKER_AUTHORITY_V1 = True
++
++PROFILE_TOOLS: Mapping[str, frozenset[str]] = {
++    "web": frozenset({"web_search", "web_extract"}),
++    "repo_read": frozenset({"read_file", "search_files"}),
++    "implementation": frozenset({"read_file", "search_files", "write_file", "patch"}),
++}
++PROFILE_TOOLSETS: Mapping[str, tuple[str, ...]] = {
++    "web": ("web",),
++    "repo_read": ("file",),
++    "implementation": ("file",),
++}
++#: Profiles this host is willing to seal for a bound-start child.
++BOUND_PROFILES: frozenset[str] = frozenset({"web", "repo_read"})
++_TOOL_SOURCE_TOOLSET: Mapping[str, str] = {
++    "web_search": "web",
++    "web_extract": "web",
++    "read_file": "file",
++    "search_files": "file",
++    "write_file": "file",
++    "patch": "file",
++}
++_WRITE_TOOLS = frozenset({"write_file", "patch"})
++_DISALLOWED_DETAIL = {
++    "terminal": "shell/process execution is unavailable in this worker profile",
++    "process_manage": "process management is unavailable in this worker profile",
++    "execute_code": "arbitrary code execution is unavailable in this worker profile",
++    "manage_connections": "credentialed connectors are unavailable in this worker profile",
++    "skill_manage": "skill management is unavailable in this worker profile",
++    "skills_list": "the skill catalog is unavailable in this worker profile",
++    "skill_view": "the skill catalog is unavailable in this worker profile",
++    "delegate_task": "nested delegation is unavailable in this worker profile",
++    "tool_call": "the deferred tool bridge is unavailable in this worker profile",
++}
++_IMPLEMENTATION_LOCK = threading.Lock()
++_IMPLEMENTATION_OPERATOR_ROOTS: set[Path] = set()
++
++
++class WorkerAuthorityError(ValueError):
++    """A requested execution profile cannot be safely supplied by this host."""
++
++
++def _real(path: Any) -> Optional[Path]:
++    try:
++        return Path(os.path.realpath(os.path.abspath(str(path))))
++    except (OSError, ValueError, TypeError):
++        return None
++
++
++def _within(candidate: Path, root: Path) -> bool:
++    try:
++        left, right = os.path.normcase(str(candidate)), os.path.normcase(str(root))
++        return os.path.commonpath([left, right]) == right
++    except ValueError:
++        return False
++
++
++def _is_link_entry(path: Path) -> bool:
++    """True for a symlink, junction, or Windows reparse-point component."""
++    try:
++        info = path.lstat()
++    except (OSError, ValueError):
++        return False
++    if stat.S_ISLNK(info.st_mode):
++        return True
++    if getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
++        return True
++    is_junction = getattr(path, "is_junction", None)
++    if callable(is_junction):
++        try:
++            if is_junction():
++                return True
++        except (OSError, ValueError):
++            return True
++    return False
++
++
++def _has_link_component(path: Path) -> bool:
++    anchor = path.anchor
++    if anchor:
++        current = Path(anchor)
++        rest = path.parts[1:]
++    else:
++        parts = path.parts
++        if not parts:
++            return False
++        current = Path(parts[0])
++        rest = parts[1:]
++    for part in rest:
++        current = current / part
++        if _is_link_entry(current):
++            return True
++    return False
++
++
++def _hermes_home_paths() -> list[Path]:
++    homes: list[Path] = []
++    try:
++        from hermes_constants import get_hermes_home
++        homes.append(Path(get_hermes_home()))
++    except Exception:
++        pass
++    try:
++        from hermes_constants import get_routing_process_hermes_home
++        homes.append(Path(get_routing_process_hermes_home()))
++    except Exception:
++        pass
++    try:
++        homes.append(Path.home() / ".hermes")
++    except Exception:
++        pass
++    resolved: list[Path] = []
++    for home in homes:
++        real = _real(home)
++        if real is not None and real not in resolved:
++            resolved.append(real)
++    return resolved
++
++
++def _path_in_hermes_home(real: Path) -> bool:
++    return any(_within(real, home) for home in _hermes_home_paths())
++
++
++def _validate_root_form(requested: Any) -> Optional[Path]:
++    """Shape-check a provider-requested root before any trust comparison."""
++    if not isinstance(requested, (str, Path)):
++        return None
++    raw = str(requested).strip()
++    if not raw or raw.startswith("~"):
++        return None
++    path = Path(raw)
++    if not path.is_absolute():
++        return None
++    try:
++        if path.parent == path or str(path) == path.anchor:
++            return None
++    except (OSError, ValueError):
++        return None
++    if _has_link_component(path):
++        return None
++    real = _real(path)
++    if real is None or not real.is_dir():
++        return None
++    if real.parent == real or str(real) == real.anchor:
++        return None
++    if _path_in_hermes_home(real):
++        return None
++    return real
++
++
++def authorize_implementation_root(root: Any) -> Path:
++    """Host-operator binding for ``implementation``; never populated from a route.
++
++    A provider route can only request a profile and a root. This explicit host
++    call records that an operator authorized writes for one exact directory.
++    """
++    candidate = _validate_root_form(root)
++    if candidate is None:
++        raise WorkerAuthorityError(
++            "Implementation authorization requires an existing absolute non-link directory outside Hermes profile data.")
++    with _IMPLEMENTATION_LOCK:
++        _IMPLEMENTATION_OPERATOR_ROOTS.add(candidate)
++    return candidate
++
++
++def clear_implementation_authorizations() -> None:
++    """Test/diagnostic reset for host operator implementation bindings."""
++    with _IMPLEMENTATION_LOCK:
++        _IMPLEMENTATION_OPERATOR_ROOTS.clear()
++
++
++def _implementation_root_authorized(root: Path) -> bool:
++    with _IMPLEMENTATION_LOCK:
++        return root in _IMPLEMENTATION_OPERATOR_ROOTS
++
++
++@dataclass(frozen=True, slots=True)
++class WorkerAuthority:
++    """Sealed launch authority: exact tool names and optional confined root."""
++
++    profile: str
++    allowed_tools: frozenset[str]
++    root: Optional[Path] = None
++    writes: bool = False
++    authorized: bool = False
++
++    def tool_allowed(self, name: str) -> bool:
++        return name in self.allowed_tools
++
++    def path_refusal(self, resolved_path: Any, *, write: bool = False) -> Optional[str]:
++        """Why *resolved_path* is outside this profile's root (None when allowed)."""
++        if self.root is None:
++            return None
++        if write and not self.writes:
++            return f"Blocked: execution profile '{self.profile}' is read-only; writes are not allowed."
++        target = _real(resolved_path)
++        if target is None:
++            return (f"Blocked: execution profile '{self.profile}' could not resolve the path inside "
++                    f"its authorized root ({self.root}).")
++        if not _within(target, self.root):
++            return (f"Blocked: path is outside the authorized root ({self.root}) for execution profile "
++                    f"'{self.profile}'. Only paths inside the authorized checkout are readable.")
++        return None
++
++
++_ACTIVE_AUTHORITY: contextvars.ContextVar[Optional[WorkerAuthority]] = contextvars.ContextVar(
++    "hermes_worker_authority", default=None,
++)
++
++
++def current_worker_authority() -> Optional[WorkerAuthority]:
++    return _ACTIVE_AUTHORITY.get()
++
++
++@contextlib.contextmanager
++def bound_worker_authority(authority: Optional[WorkerAuthority]) -> Iterator[None]:
++    token = _ACTIVE_AUTHORITY.set(authority)
++    try:
++        yield
++    finally:
++        _ACTIVE_AUTHORITY.reset(token)
++
++
++def current_path_refusal(resolved_path: Any, *, write: bool = False) -> Optional[str]:
++    authority = _ACTIVE_AUTHORITY.get()
++    return None if authority is None else authority.path_refusal(resolved_path, write=write)
++
++
++def worker_tool_refusal(authority: Optional[WorkerAuthority], name: str, args: Any = None) -> Optional[str]:
++    """Refuse a tool name outside a sealed authority (None when allowed)."""
++    if authority is None or authority.tool_allowed(name):
++        return None
++    detail = _DISALLOWED_DETAIL.get(name, "this tool is not part of the worker execution profile")
++    return f"Worker execution profile '{authority.profile}' does not allow tool '{name}': {detail}."
++
++
++def worker_tool_refusal_for_current(name: str, args: Any = None) -> Optional[str]:
++    return worker_tool_refusal(_ACTIVE_AUTHORITY.get(), name, args)
++
++
++def worker_toolset_names(profile: str) -> tuple[str, ...]:
++    try:
++        return PROFILE_TOOLSETS[profile]
++    except KeyError:
++        raise WorkerAuthorityError(f"Unsupported worker execution profile {profile!r}; no worker was started.") from None
++
++
++def _parent_surface(parent_agent: Any) -> frozenset[str]:
++    names = getattr(parent_agent, "valid_tool_names", None)
++    if not isinstance(names, (set, frozenset, list, tuple)):
++        return frozenset()
++    return frozenset(str(name) for name in names)
++
++
++def _confirm_host_surface(profile: str, names: frozenset[str]) -> None:
++    """Require the exact tools to be on the parent's live surface and stock toolsets."""
++    from tools.toolsets import resolve_toolset
++
++    for name in sorted(PROFILE_TOOLS[profile]):
++        if name not in names:
++            raise WorkerAuthorityError(
++                f"Worker execution profile '{profile}' requires host tool '{name}', which this session does not expose; "
++                "no worker was started and parent access was not inherited.")
++        expected_toolset = _TOOL_SOURCE_TOOLSET[name]
++        static_tools = set(resolve_toolset(expected_toolset, include_registry=False))
++        if name not in static_tools:
++            raise WorkerAuthorityError(
++                f"Worker execution profile '{profile}' could not confirm '{name}' on the host's public "
++                f"'{expected_toolset}' surface; no worker was started.")
++        try:
++            from tools.registry import registry
++
++            entry = registry.get_entry(name)
++        except Exception:
++            entry = None
++        if entry is not None:
++            if getattr(entry, "toolset", None) != expected_toolset:
++                raise WorkerAuthorityError(
++                    f"Worker execution profile '{profile}' refused '{name}': its registered toolset is not "
++                    f"'{expected_toolset}'.")
++            module = getattr(getattr(entry, "handler", None), "__module__", "") or ""
++            if not module.startswith("tools."):
++                raise WorkerAuthorityError(
++                    f"Worker execution profile '{profile}' refused '{name}': it is not a host-owned tool.")
++
++
++def _add_trusted(roots: list[Path], value: Any) -> None:
++    if not isinstance(value, (str, Path)) or not str(value).strip():
++        return
++    raw = str(value)
++    if raw.startswith("~"):
++        return
++    path = Path(raw)
++    if not path.is_absolute():
++        return
++    real = _real(path)
++    if real is not None and real.is_dir() and real not in roots:
++        roots.append(real)
++
++
++def _host_trusted_roots(parent_agent: Any) -> list[Path]:
++    """Independent host scope: the parent session workspace and registered Projects."""
++    roots: list[Path] = []
++    for attr in ("session_cwd", "cwd", "terminal_cwd"):
++        _add_trusted(roots, getattr(parent_agent, attr, None))
++    try:
++        from agent.subagents.progress import _resolve_workspace_hint
++
++        _add_trusted(roots, _resolve_workspace_hint(parent_agent))
++    except Exception:
++        pass
++    try:
++        from terminal_backends.workspace_paths import _authoritative_workspace_root
++
++        task_id = getattr(parent_agent, "_current_task_id", None)
++        if not (isinstance(task_id, str) and task_id):
++            session_id = getattr(parent_agent, "session_id", None)
++            task_id = session_id if isinstance(session_id, str) and session_id else "default"
++        _add_trusted(roots, _authoritative_workspace_root(task_id))
++    except Exception:
++        pass
++    try:
++        from hermes_cli import projects_db
++
++        profile = projects_db.current_profile()
++        for project in projects_db.list_profile_projects(profile):
++            _add_trusted(roots, getattr(project, "primary_path", None))
++            for folder in getattr(project, "folders", ()) or ():
++                _add_trusted(roots, getattr(folder, "path", None))
++    except Exception:
++        pass
++    return roots
++
++
++def resolve_worker_authority(
++    profile: Any,
++    root: Any,
++    authorized: Any,
++    parent_agent: Any,
++    *,
++    bound: bool = False,
++) -> WorkerAuthority:
++    """Host-resolve a provider's requested execution profile or refuse it."""
++    if not isinstance(profile, str):
++        raise WorkerAuthorityError("Unsupported worker execution profile; no worker was started.")
++    profile = profile.strip()
++    if profile not in PROFILE_TOOLS:
++        raise WorkerAuthorityError(f"Unsupported worker execution profile {profile!r}; no worker was started.")
++    if bound and profile not in BOUND_PROFILES:
++        raise WorkerAuthorityError(
++            f"Worker execution profile {profile!r} is not available through bound start; "
++            "no worker was started and parent tools were not inherited.")
++    surface = _parent_surface(parent_agent)
++    if not surface:
++        raise WorkerAuthorityError(
++            f"Worker execution profile '{profile}' cannot confirm the parent's live tool surface; no worker was started.")
++    _confirm_host_surface(profile, surface)
++    resolved_root: Optional[Path] = None
++    if profile == "web":
++        if root not in (None, ""):
++            raise WorkerAuthorityError(
++                "Worker execution profile 'web' does not take an execution_root; no worker was started.")
++    else:
++        if root is None:
++            raise WorkerAuthorityError(
++                f"Worker execution profile '{profile}' requires an authorized root for path-scoped access; "
++                "no worker was started.")
++        resolved_root = _validate_root_form(root)
++        if resolved_root is None:
++            raise WorkerAuthorityError(
++                f"Worker execution profile '{profile}' refused execution_root {root!r}: it must be an existing "
++                "absolute non-link directory outside Hermes profile data; no worker was started.")
++        if profile == "implementation":
++            if authorized is not True:
++                raise WorkerAuthorityError(
++                    "Worker execution profile 'implementation' must be explicitly authorized by the host route; "
++                    "no worker was started.")
++            if not _implementation_root_authorized(resolved_root):
++                raise WorkerAuthorityError(
++                    "Worker execution profile 'implementation' requires a host operator authorization binding for "
++                    f"its root ({resolved_root}); a provider-supplied boolean is not authorization; no worker was started.")
++        trusted_roots = _host_trusted_roots(parent_agent)
++        if not any(_within(resolved_root, trusted) for trusted in trusted_roots):
++            raise WorkerAuthorityError(
++                f"Worker execution profile '{profile}' refused execution_root {root!r}: it is outside the host's "
++                "trusted workspace or registered Projects scope; no worker was started.")
++    return WorkerAuthority(
++        profile=profile,
++        allowed_tools=PROFILE_TOOLS[profile],
++        root=resolved_root,
++        writes=profile == "implementation",
++        authorized=profile == "implementation" and authorized is True,
++    )
+diff --git a/agent/tool_executor.py b/agent/tool_executor.py
+index 6b51a6d..498307a 100644
+--- a/agent/tool_executor.py
++++ b/agent/tool_executor.py
+@@ -680,8 +680,12 @@ def _dispatch_authorized_once(
+     # Deny-by-default for a hosted scope, before plugin hooks, guardrails or any executor: every
+     # sequential, concurrent and batched call reaches its executor (inline, memory provider, context
+     # engine, registry) only through here.
++    from agent.subagents.worker_authority import bound_worker_authority, worker_tool_refusal
+     from tools.context import hosted_tool_refusal
+-    block_message, block_error_type = hosted_tool_refusal(ref.name), "hosted_tool_refused"
++    worker_authority = getattr(agent, "_worker_authority", None)
++    block_message, block_error_type = worker_tool_refusal(worker_authority, ref.name, ref.args), "worker_authority_refused"
++    if block_message is None:
++        block_message, block_error_type = hosted_tool_refusal(ref.name), "hosted_tool_refused"
+     if block_message is None:
+         block_message, block_error_type = scope_block, "tool_scope_block"
+     if block_message is None:
+@@ -722,7 +726,8 @@ def _dispatch_authorized_once(
+         emit_on_tool_start(agent, function_name=ref.name, function_args=ref.args, effective_task_id=ref.task_id, tool_call_id=ref.call_id, middleware_trace=ref.trace)
+     from tools.context import bound_tool_progress
+     from tools.mcp.elicitation import bound_form_asker
+-    with bound_tool_progress(agent.tool_progress_callback, ref.name, ref.call_id), collect_dispatch_facts() as facts, \
++    worker_context = bound_worker_authority(worker_authority) if worker_authority is not None else contextlib.nullcontext()
++    with bound_tool_progress(agent.tool_progress_callback, ref.name, ref.call_id), worker_context, collect_dispatch_facts() as facts, \
+             bound_form_asker(getattr(agent, "clarify_callback", None)), session_worktrees.recording_nested_calls(agent):
+         try:
+             return _run_with_activity_heartbeat(agent, ref.name, lambda: execute(ref.args))
+diff --git a/run_agent.py b/run_agent.py
+index 29a510f..5530ab4 100644
+--- a/run_agent.py
++++ b/run_agent.py
+@@ -280,6 +280,7 @@ class AIAgent(
+         capabilities: dict[str, bool] | None = None, cwd: str | None = None,
+         side_agent: bool = False, memory_manager=None, memory_agent_context: str | None = None,
+         tool_result_metadata_callback: Optional[Callable[..., dict]] = None,
++        worker_authority=None,
+     ):
+         """Forwarder — see ``agent.agent_init.init_agent`` (same keyword parameters, minus ``tool_delay``)."""
+         init_kwargs = {k: v for k, v in locals().items() if k not in ("self", "tool_delay")}
+diff --git a/tests/agent/subagents/test_bound_worker_authority_host.py b/tests/agent/subagents/test_bound_worker_authority_host.py
+new file mode 100644
+index 0000000..58a0c1e
+--- /dev/null
++++ b/tests/agent/subagents/test_bound_worker_authority_host.py
+@@ -0,0 +1,426 @@
++"""SC5 worker authority on the real bound-start child path.
++
++The provider proposes an execution profile and root; the host validates them
++against its own trusted scope, seals a WorkerAuthority before any child is
++built or admission is committed, and refuses an invalid/missing profile for
++that task alone instead of inheriting the parent's tools.
++"""
++from __future__ import annotations
++
++import json
++import os
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++
++from agent.delegation_provider import DelegationProvider
++from agent.delegation_registry import register_provider, restore_registration
++from agent.subagents import routes
++from agent.subagents.spawn import _build_children
++from agent.subagents.worker_authority import (
++    WORKER_AUTHORITY_V1,
++    WorkerAuthorityError,
++    bound_worker_authority,
++    resolve_worker_authority,
++)
++from hermes_constants import hermes_home_key
++
++_SELECTOR = "custom:bound-worker-fixture"
++_PROVIDER_CONFIG = {"providers": {"bound-worker-fixture": {
++    "base_url": "https://child.invalid/v1", "api_key": "fixture-bound-key"}}}
++_FORBIDDEN = {
++    "terminal", "process_manage", "execute_code", "skills_list", "skill_view", "skill_manage",
++    "manage_connections", "delegate_task", "tool_call",
++}
++
++
++class _BoundWorkerProvider(DelegationProvider):
++    """Legacy-shaped bound provider: no worker-authority capability marker."""
++
++    name = "bound-worker-fixture"
++
++    def __init__(self, proposals):
++        # proposals: a dict, or callable(task) -> dict, or list indexed by task["index"].
++        self.proposals = proposals
++        self.proposed: list[dict] = []
++        self.committed: list[tuple[str, dict]] = []
++        self.receipts: list[dict] = []
++
++    def session_routing_v1(self):
++        raise AssertionError("capability marker must be detected without being called")
++
++    def task_parameters(self, config):
++        return {}
++
++    def route_task(self, task, config):
++        raise AssertionError("the bound path must use propose_bound_start")
++
++    def _document(self, task):
++        if callable(self.proposals):
++            return dict(self.proposals(task))
++        if isinstance(self.proposals, list):
++            return dict(self.proposals[task.get("index", 0)])
++        return dict(self.proposals)
++
++    def propose_bound_start(self, task, lookup):
++        self.proposed.append(dict(task))
++        document = {
++            "revision": 0, "role": "scout", "alias": "fixture-alias", "selector": _SELECTOR,
++            "model": "Exact/Model", "reasoning_effort": None,
++        }
++        document.update(self._document(task))
++        return document
++
++    def commit_bound_start(self, proposal, attempt_id, attestation):
++        self.committed.append(("commit_bound_start", dict(proposal)))
++        return {"attempt_id": attempt_id, "at": 1, "newly_recorded": True}
++
++    def commit_bound_start_observed_v1(self, proposal, attempt_id, attestation):
++        self.committed.append(("commit_bound_start_observed_v1", dict(proposal)))
++        return {"attempt_id": attempt_id, "at": 1, "newly_recorded": True}
++
++    def read_bound_start_receipt(self, proposal, attempt_id, attestation):
++        self.receipts.append(dict(proposal))
++        return {"attempt_id": attempt_id, "at": 1, "newly_recorded": False}
++
++    def record_bound_child_outcome_v1(self, attempt_id, outcome):
++        raise AssertionError("outcome observation is not enabled in this fixture")
++
++
++class _ScopedBoundWorkerProvider(_BoundWorkerProvider):
++    """Opts into the scoped contract; omission of a profile is then a refusal."""
++
++    def worker_authority_v1(self):
++        raise AssertionError("capability marker must be detected without being called")
++
++
++def _bound_config(provider, *, legacy=False):
++    entry = {"admission_protocol": "bound-start-v1"}
++    if legacy:
++        entry["legacy_unscoped_bound"] = True
++    return {"backend": provider.name, "backends": {provider.name: entry}}
++
++
++def _register(provider):
++    scope = hermes_home_key()
++    register_provider(provider, scope=scope)
++    return lambda: restore_registration(provider.name, provider, None, scope=scope)
++
++
++def _parent(root: Path):
++    from run_agent import AIAgent
++    agent = AIAgent(
++        api_key="fixture-key", base_url="https://openrouter.ai/api/v1", provider="openrouter",
++        api_mode="chat_completions", model="anthropic/claude-sonnet-4.6", platform="cli", quiet_mode=True,
++        skip_context_files=True, skip_memory=True, save_trajectories=False,
++        enabled_toolsets=["web", "file", "terminal", "skills", "code_execution", "connections"],
++        session_id="parent-bound-authority", cwd=str(root),
++    )
++    # The session's delegate_task tools were built from this backend.
++    agent._delegation_backend = "bound-worker-fixture"
++    return agent
++
++
++def _tool_names(agent):
++    return {tool["function"]["name"] for tool in agent.tools}
++
++
++def _resolve(provider, tasks, parent, *, legacy=False):
++    return routes.resolve_task_routes(tasks, _bound_config(provider, legacy=legacy), parent)
++
++
++def _build(routes_, tasks, parent):
++    from agent.subagents.progress import _build_child_progress_callback  # noqa: F401  (import parity)
++    return _build_children(
++        tasks, [None] * len(tasks), routes_, top_role="leaf", max_iterations=2,
++        parent_agent=parent, live_deleg_id=None, live_writers=[],
++    )
++
++
++@pytest.fixture()
++def env(tmp_path, monkeypatch):
++    home = tmp_path / "hermes_home"
++    home.mkdir()
++    (home / "config.yaml").write_text(
++        "prompt_caching:\n  cache_ttl: 5m\nmodel:\n  default: anthropic/claude-sonnet-4.6\n",
++        encoding="utf-8",
++    )
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    root = tmp_path / "workspace" / "repo"
++    root.mkdir(parents=True)
++    (root / "module.py").write_text("VALUE = 42\n", encoding="utf-8")
++    parent = _parent(root)
++    try:
++        with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++            yield SimpleNamespace(home=home, tmp=tmp_path, root=root, parent=parent)
++    finally:
++        parent.close()
++
++
++def test_real_bound_child_exposes_exact_profile_allowlists(env):
++    assert WORKER_AUTHORITY_V1 is True
++    parent, root = env.parent, env.root
++    assert "terminal" in parent.valid_tool_names and "skills_list" in parent.valid_tool_names
++
++    def check(provider, task, profile, expected_tools, expected_root=None):
++        restore = _register(provider)
++        try:
++            with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++                resolved, error = _resolve(provider, [task], parent)
++                assert error is None
++                route, = resolved
++                assert route.error is None, route.error
++                assert route.bound_start is not None
++                assert route.worker_authority.profile == profile
++                assert route.worker_authority.allowed_tools == expected_tools
++                if expected_root is not None:
++                    assert route.worker_authority.root == expected_root.resolve()
++                children, build_error = _build([route], [task], parent)
++                assert build_error is None
++                assert len(children) == 1
++                _, _, child = children[0]
++                try:
++                    names = _tool_names(child)
++                    assert names == expected_tools, names
++                    assert child.valid_tool_names == expected_tools
++                    assert not (names & _FORBIDDEN), names & _FORBIDDEN
++                    assert child._worker_authority is route.worker_authority
++                    assert child._delegate_bound_start is route.bound_start
++                    from agent.system_prompt import _skills_prompt
++                    assert _skills_prompt(child) == ""
++                    with bound_worker_authority(child._worker_authority):
++                        from tools.calls import handle_function_call
++                        if profile == "repo_read":
++                            ok = handle_function_call(
++                                "read_file", {"path": str(root / "module.py")},
++                                task_id="worker-test", session_id="worker-test")
++                            assert "VALUE = 42" in ok
++                            refused_write = handle_function_call(
++                                "write_file", {"path": str(root / "new.py"), "content": "x = 1\n"},
++                                task_id="worker-test", session_id="worker-test")
++                            assert "does not allow tool 'write_file'" in refused_write
++                            refused_shell = handle_function_call(
++                                "terminal", {"command": "echo should-not-run"},
++                                task_id="worker-test", session_id="worker-test")
++                            assert "does not allow tool 'terminal'" in refused_shell
++                            outside_file = env.tmp / "outside.txt"
++                            outside_file.write_text("OUTSIDE\n", encoding="utf-8")
++                            refused_outside = handle_function_call(
++                                "read_file", {"path": str(outside_file)},
++                                task_id="worker-test", session_id="worker-test")
++                            assert "outside" in refused_outside.lower() or "authorized root" in refused_outside.lower()
++                        else:
++                            refused_read = handle_function_call(
++                                "read_file", {"path": str(root / "module.py")},
++                                task_id="worker-test", session_id="worker-test")
++                            assert "does not allow tool 'read_file'" in refused_read
++                finally:
++                    child.close()
++        finally:
++            restore()
++
++    repo_provider = _ScopedBoundWorkerProvider(
++        {"execution_profile": "repo_read", "execution_root": str(root)})
++    check(repo_provider, {"goal": "inspect repo"}, "repo_read",
++          frozenset({"read_file", "search_files"}), root)
++
++    web_provider = _ScopedBoundWorkerProvider({"execution_profile": "web"})
++    check(web_provider, {"goal": "research web"}, "web",
++          frozenset({"web_search", "web_extract"}))
++
++    # A model-supplied reserved field never becomes provider route input.
++    restore = _register(repo_provider)
++    try:
++        repo_provider.proposed.clear()
++        with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++            resolved, error = _resolve(repo_provider, [{
++                "goal": "inspect repo", "execution_profile": "web", "execution_root": str(env.tmp),
++                "execution_authorized": True, "worker_authority": "fake",
++            }], parent)
++        assert error is None
++        route, = resolved
++        assert route.error is None, route.error
++        assert route.worker_authority.profile == "repo_read"
++        assert "execution_profile" not in repo_provider.proposed[0]
++        assert "execution_root" not in repo_provider.proposed[0]
++        assert "execution_authorized" not in repo_provider.proposed[0]
++    finally:
++        restore()
++
++
++def test_refused_bound_task_is_pre_debit_and_siblings_still_build(env):
++    parent, root, tmp = env.parent, env.root, env.tmp
++    outside = tmp / "outside"
++    outside.mkdir()
++
++    good = {"execution_profile": "web"}
++    documents = {
++        0: {"execution_profile": "repo_read", "execution_root": str(outside)},
++        1: good,
++    }
++    provider = _ScopedBoundWorkerProvider(lambda task: documents[task["index"]])
++    restore = _register(provider)
++    tasks = [{"goal": "outside read"}, {"goal": "public web"}]
++    try:
++        with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++            resolved, error = _resolve(provider, tasks, parent)
++            assert error is None
++            routes_, = (resolved,)
++            assert len(routes_) == 2
++            bad, ok = routes_
++            assert bad.error and ("trusted" in bad.error.lower() or "authorized root" in bad.error.lower())
++            assert bad.bound_start is None and bad.worker_authority is None
++            assert ok.error is None, ok.error
++            assert ok.bound_start is not None
++            assert provider.committed == []
++            children, build_error = _build(routes_, tasks, parent)
++            assert build_error is None
++            assert [index for index, _, _ in children] == [1]
++            _, _, child = children[0]
++            try:
++                assert _tool_names(child) == {"web_search", "web_extract"}
++                # The real bound child matches its proposal and can spend the one admission.
++                assert ok.bound_start.refusal(child) is None
++                assert len(provider.committed) == 1
++                method, document = provider.committed[0]
++                assert method == "commit_bound_start"
++                assert document["execution_profile"] == "web"
++                assert "_orchestra_session_id" in document
++            finally:
++                child.close()
++    finally:
++        restore()
++
++
++def test_missing_or_invalid_bound_profile_refuses_without_inheritance(env):
++    parent, root, tmp = env.parent, env.root, env.tmp
++    legacy_root = tmp / "workspace" / "legacy_repo"
++    legacy_root.mkdir()
++
++    bad_documents = {
++        "missing": {},
++        "unknown": {"execution_profile": "shell_admin"},
++        "implementation-bool": {
++            "execution_profile": "implementation", "execution_root": str(root),
++            "execution_authorized": True,
++        },
++        "root-without-profile": {"execution_root": str(root)},
++        "repo-without-root": {"execution_profile": "repo_read"},
++        "repo-relative-root": {"execution_profile": "repo_read", "execution_root": "repo"},
++        "profile-home-root": {"execution_profile": "repo_read", "execution_root": str(env.home)},
++    }
++    for name, document in bad_documents.items():
++        provider = _ScopedBoundWorkerProvider(document)
++        restore = _register(provider)
++        try:
++            with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++                resolved, error = _resolve(provider, [{"goal": name}], parent)
++            assert error is None
++            route, = resolved
++            assert route.error, (name, route.execution_profile)
++            assert route.bound_start is None and route.worker_authority is None and route.legacy_unscoped is False
++            assert provider.committed == [], name
++        finally:
++            restore()
++            # same provider name: re-registering next iteration restores nothing; clear scope
++            # by letting register overwrite (restore_registration puts the previous provider back).
++
++    # A legacy provider omitting the profile is refused unless the host config
++    # explicitly selects legacy unscoped compatibility.
++    legacy_provider = _BoundWorkerProvider({})
++    restore = _register(legacy_provider)
++    try:
++        with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++            resolved, error = _resolve(legacy_provider, [{"goal": "legacy"}], parent)
++        assert error is None
++        route, = resolved
++        assert route.error
++        assert route.bound_start is None and route.worker_authority is None
++        assert legacy_provider.committed == []
++
++        with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++            resolved, error = _resolve(legacy_provider, [{"goal": "legacy explicit"}], parent, legacy=True)
++        assert error is None
++        route, = resolved
++        assert route.error is None, route.error
++        assert route.legacy_unscoped is True
++        assert route.worker_authority is None and route.execution_profile is None
++    finally:
++        restore()
++
++    # A provider that declares the scoped contract cannot opt back into legacy
++    # inheritance through the legacy flag.
++    scoped = _ScopedBoundWorkerProvider({})
++    restore = _register(scoped)
++    try:
++        with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++            resolved, error = _resolve(scoped, [{"goal": "scoped missing"}], parent, legacy=True)
++        assert error is None
++        route, = resolved
++        assert route.error
++        assert route.legacy_unscoped is False
++        assert scoped.committed == []
++    finally:
++        restore()
++
++
++def test_bound_root_accepts_registered_project_scope_and_rejects_links(env):
++    parent, root, tmp = env.parent, env.root, env.tmp
++    project = tmp / "workspace" / "project"
++    project.mkdir()
++    provider = _ScopedBoundWorkerProvider(
++        {"execution_profile": "repo_read", "execution_root": str(project)})
++    restore = _register(provider)
++    try:
++        with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG), \
++                patch("hermes_cli.projects_db.list_profile_projects",
++                      return_value=[SimpleNamespace(primary_path=str(project))]):
++            resolved, error = _resolve(provider, [{"goal": "registered project"}], parent)
++        assert error is None
++        route, = resolved
++        assert route.error is None, route.error
++        assert route.worker_authority.root == project.resolve()
++
++        # A link inside the trusted workspace that points outside is refused.
++        outside = tmp / "outside-link-target"
++        outside.mkdir()
++        link = root / "escape"
++        try:
++            os.symlink(outside, link, target_is_directory=True)
++        except (OSError, NotImplementedError):
++            link = None
++        if link is not None:
++            linked = _ScopedBoundWorkerProvider(
++                {"execution_profile": "repo_read", "execution_root": str(link)})
++            restore_link = _register(linked)
++            try:
++                with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++                    resolved, error = _resolve(linked, [{"goal": "linked root"}], parent)
++                route, = resolved
++                assert route.error
++                assert linked.committed == []
++            finally:
++                restore_link()
++    finally:
++        restore()
++
++
++def test_implementation_requires_host_binding_not_provider_boolean(env):
++    parent, root, tmp = env.parent, env.root, env.tmp
++    provider = _ScopedBoundWorkerProvider(
++        {"execution_profile": "implementation", "execution_root": str(root), "execution_authorized": True})
++    restore = _register(provider)
++    try:
++        with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++            resolved, error = _resolve(provider, [{"goal": "write"}], parent)
++        assert error is None
++        route, = resolved
++        assert route.error
++        assert "implementation" in route.error.lower() or "authorized" in route.error.lower()
++        assert route.bound_start is None and provider.committed == []
++    finally:
++        restore()
++    with pytest.raises(WorkerAuthorityError):
++        resolve_worker_authority("implementation", str(root), True, parent)
+diff --git a/tests/agent/subagents/test_session_routing_host.py b/tests/agent/subagents/test_session_routing_host.py
+index 3f1c8ce..862aede 100644
+--- a/tests/agent/subagents/test_session_routing_host.py
++++ b/tests/agent/subagents/test_session_routing_host.py
+@@ -156,7 +156,8 @@ class SessionRoutingHostTests(TestCase):
+         self.assertNotIn(_SCOPE, provider.tasks[0])
+ 
+     def _bound_config(self, provider, *, observe=False):
+-        entry = {"admission_protocol": "bound-start-v1"}
++        # Explicit legacy-unscoped bound compatibility (no worker profile).
++        entry = {"admission_protocol": "bound-start-v1", "legacy_unscoped_bound": True}
+         if observe:
+             entry["observe_bound_child_outcomes"] = True
+         return {"backend": provider.name, "backends": {provider.name: entry}}
+diff --git a/tests/agent/subagents/test_worker_authority_dispatch_host.py b/tests/agent/subagents/test_worker_authority_dispatch_host.py
+new file mode 100644
+index 0000000..020e54e
+--- /dev/null
++++ b/tests/agent/subagents/test_worker_authority_dispatch_host.py
+@@ -0,0 +1,259 @@
++"""SC5 bound-worker dispatch, indirect-path, and invariant proofs.
++
++The bound-start route seals the same authority used by unbound routes; these
++tests exercise that sealed child through the real dispatch entry, prove private
++web targets and outside search hits stay refused, and confirm the admission
++receipt/alias/debit contract did not change.
++"""
++from __future__ import annotations
++
++import json
++import time
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++
++from agent.delegation_provider import DelegationProvider
++from agent.delegation_registry import register_provider, restore_registration
++from agent.subagents import routes
++from agent.subagents.spawn import _build_children
++from agent.subagents.worker_authority import (
++    bound_worker_authority,
++    resolve_worker_authority,
++)
++from hermes_constants import hermes_home_key
++
++_SELECTOR = "custom:bound-dispatch-fixture"
++_PROVIDER_CONFIG = {"providers": {"bound-dispatch-fixture": {
++    "base_url": "https://child.invalid/v1", "api_key": "fixture-bound-key"}}}
++
++
++class _BoundProvider(DelegationProvider):
++    name = "bound-dispatch-fixture"
++
++    def __init__(self, document: dict):
++        self.document = dict(document)
++        self.proposed: list[dict] = []
++        self.committed: list[tuple[str, dict]] = []
++
++    def session_routing_v1(self):
++        raise AssertionError("capability marker must be detected without being called")
++
++    def worker_authority_v1(self):
++        raise AssertionError("capability marker must be detected without being called")
++
++    def task_parameters(self, config):
++        return {}
++
++    def route_task(self, task, config):
++        raise AssertionError("the bound path must use propose_bound_start")
++
++    def propose_bound_start(self, task, lookup):
++        self.proposed.append(dict(task))
++        return {
++            "revision": 0, "role": "scout", "alias": "fixture-alias", "selector": _SELECTOR,
++            "model": "Exact/Model", "reasoning_effort": None, **self.document,
++        }
++
++    def commit_bound_start(self, proposal, attempt_id, attestation):
++        self.committed.append(("commit_bound_start", dict(proposal)))
++        return {"attempt_id": attempt_id, "at": 1, "newly_recorded": True}
++
++    def commit_bound_start_observed_v1(self, proposal, attempt_id, attestation):
++        self.committed.append(("commit_bound_start_observed_v1", dict(proposal)))
++        return {"attempt_id": attempt_id, "at": 1, "newly_recorded": True}
++
++    def read_bound_start_receipt(self, proposal, attempt_id, attestation):
++        return {"attempt_id": attempt_id, "at": 1, "newly_recorded": False}
++
++
++def _parent(root: Path):
++    from run_agent import AIAgent
++
++    agent = AIAgent(
++        api_key="fixture-key", base_url="https://openrouter.ai/api/v1", provider="openrouter",
++        api_mode="chat_completions", model="anthropic/claude-sonnet-4.6", platform="cli", quiet_mode=True,
++        skip_context_files=True, skip_memory=True, save_trajectories=False,
++        enabled_toolsets=["web", "file", "terminal", "skills", "code_execution", "connections"],
++        session_id="parent-bound-dispatch", cwd=str(root),
++    )
++    agent._delegation_backend = "bound-dispatch-fixture"
++    return agent
++
++
++def _register(provider):
++    scope = hermes_home_key()
++    register_provider(provider, scope=scope)
++    return lambda: restore_registration(provider.name, provider, None, scope=scope)
++
++
++def _config(provider, **extra):
++    return {"backend": provider.name, "backends": {provider.name: {
++        "admission_protocol": "bound-start-v1", **extra}}}
++
++
++@pytest.fixture()
++def env(tmp_path, monkeypatch):
++    home = tmp_path / "hermes_home"
++    home.mkdir()
++    (home / "config.yaml").write_text(
++        "prompt_caching:\n  cache_ttl: 5m\nmodel:\n  default: anthropic/claude-sonnet-4.6\n",
++        encoding="utf-8",
++    )
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    root = tmp_path / "workspace" / "repo"
++    root.mkdir(parents=True)
++    (root / "module.py").write_text("VALUE = 42\n", encoding="utf-8")
++    parent = _parent(root)
++    try:
++        with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++            yield SimpleNamespace(home=home, tmp=tmp_path, root=root, parent=parent)
++    finally:
++        parent.close()
++
++
++def _bound_child(env, document, *, task="inspect"):
++    provider = _BoundProvider(document)
++    restore = _register(provider)
++    try:
++        with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++            resolved, error = routes.resolve_task_routes([{"goal": task}], _config(provider), env.parent)
++        assert error is None
++        route, = resolved
++        assert route.error is None, route.error
++        children, build_error = _build_children(
++            [{"goal": task}], [None], [route], top_role="leaf", max_iterations=2,
++            parent_agent=env.parent, live_deleg_id=None, live_writers=[],
++        )
++        assert build_error is None
++        _, _, child = children[0]
++        return provider, route, child
++    finally:
++        restore()
++
++
++def test_bound_child_dispatch_refuses_indirect_capabilities(env):
++    from tools.calls import handle_function_call
++
++    provider, route, child = _bound_child(
++        env, {"execution_profile": "repo_read", "execution_root": str(env.root)})
++    try:
++        with bound_worker_authority(child._worker_authority):
++            allowed = handle_function_call(
++                "read_file", {"path": str(env.root / "module.py")},
++                task_id="bound-dispatch", session_id="bound-dispatch",
++            )
++            assert "VALUE = 42" in allowed
++            for name, args in (
++                ("write_file", {"path": str(env.root / "new.py"), "content": "x = 1\n"}),
++                ("patch", {"path": str(env.root / "module.py"), "old_string": "VALUE", "new_string": "OTHER"}),
++                ("terminal", {"command": "echo should-not-run"}),
++                ("process_manage", {"action": "list"}),
++                ("execute_code", {"code": "print('should-not-run')"}),
++                ("manage_connections", {"action": "list"}),
++                ("skills_list", {}),
++                ("skill_view", {"name": "anything"}),
++                ("skill_manage", {"action": "list"}),
++                ("delegate_task", {"tasks": [{"goal": "nested"}]}),
++                ("tool_call", {"name": "read_file", "arguments": {"path": str(env.root / "module.py")}}),
++            ):
++                refused = handle_function_call(
++                    name, args, task_id="bound-dispatch", session_id="bound-dispatch",
++                )
++                assert "does not allow tool" in refused, (name, refused)
++            assert not (env.root / "new.py").exists()
++            assert (env.root / "module.py").read_text(encoding="utf-8") == "VALUE = 42\n"
++    finally:
++        child.close()
++    assert provider.committed == []
++
++
++def test_bound_web_child_refuses_private_and_file_extraction_targets(env):
++    from tools.calls import handle_function_call
++
++    _provider, _route, child = _bound_child(env, {"execution_profile": "web"}, task="research")
++    try:
++        with bound_worker_authority(child._worker_authority):
++            # If any target reaches a backend the fixture fails immediately; no network is used.
++            with patch("tools.web_tools._get_extract_backend",
++                       side_effect=AssertionError("private target reached a web backend")):
++                refused = handle_function_call(
++                    "web_extract",
++                    {"urls": ["http://127.0.0.1:8080/secret", "http://169.254.169.254/latest",
++                              "file:///etc/passwd"]},
++                    task_id="bound-web", session_id="bound-web",
++                )
++        assert "private or internal" in refused or "Blocked" in refused, refused
++        assert "fixture content" not in refused
++    finally:
++        child.close()
++
++
++def test_bound_child_search_results_drop_outside_hits(env):
++    from tools.builtin.files.tool import _worker_filter_search_result
++
++    outside = env.tmp / "outside"
++    outside.mkdir()
++    (outside / "secret.txt").write_text("OUTSIDE_SECRET\n", encoding="utf-8")
++    _provider, _route, child = _bound_child(
++        env, {"execution_profile": "repo_read", "execution_root": str(env.root)})
++    try:
++        result = SimpleNamespace(
++            matches=[SimpleNamespace(path=str(env.root / "module.py")),
++                     SimpleNamespace(path=str(outside / "secret.txt"))],
++            files=[str(env.root / "module.py"), str(outside / "secret.txt")],
++            counts={str(env.root / "module.py"): 1, str(outside / "secret.txt"): 1},
++        )
++        with bound_worker_authority(child._worker_authority):
++            _worker_filter_search_result(result, "bound-search")
++        assert [match.path for match in result.matches] == [str(env.root / "module.py")]
++        assert result.files == [str(env.root / "module.py")]
++        assert result.counts == {str(env.root / "module.py"): 1}
++    finally:
++        child.close()
++
++
++def test_bound_missing_parent_surface_refuses_before_commit(env):
++    original = env.parent.valid_tool_names
++    env.parent.valid_tool_names = {"web_search"}
++    try:
++        provider = _BoundProvider({"execution_profile": "web"})
++        restore = _register(provider)
++        try:
++            with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++                resolved, error = routes.resolve_task_routes([{"goal": "web"}], _config(provider), env.parent)
++            assert error is None
++            route, = resolved
++            assert route.error and "web_extract" in route.error
++            assert route.bound_start is None and route.worker_authority is None
++            assert provider.committed == []
++        finally:
++            restore()
++    finally:
++        env.parent.valid_tool_names = original
++
++
++def test_bound_route_keeps_alias_credentials_and_receipt_contract(env):
++    provider, route, child = _bound_child(
++        env, {"execution_profile": "repo_read", "execution_root": str(env.root)})
++    try:
++        assert route.label == "fixture-alias"
++        assert route.backend == provider.name
++        assert route.allow_continuation is False
++        assert route.creds == {"provider": "custom", "model": "Exact/Model"}
++        assert route.reasoning_effort is None
++        assert route.worker_authority.root == env.root.resolve()
++        assert route.worker_authority.allowed_tools == frozenset({"read_file", "search_files"})
++        assert provider.committed == []
++        start = route.bound_start
++        assert start.commit(start.binding.attestation, time.monotonic() + 5)
++        method, document = provider.committed[-1]
++        assert method == "commit_bound_start"
++        assert set(document) == (set(routes._BOUND_PROPOSAL_FIELDS)
++                                 | {"execution_profile", "execution_root", "_orchestra_session_id"})
++        assert document["alias"] == "fixture-alias"
++        assert document["model"] == "Exact/Model"
++    finally:
++        child.close()
+diff --git a/tests/agent/subagents/test_worker_authority_host.py b/tests/agent/subagents/test_worker_authority_host.py
+new file mode 100644
+index 0000000..ebad624
+--- /dev/null
++++ b/tests/agent/subagents/test_worker_authority_host.py
+@@ -0,0 +1,324 @@
++"""SC5 worker authority: execution profiles reshape the real launch tool surface.
++
++The host seals an execution profile at launch from a provider route (never a
++model task field). The child gets exactly that profile's tools, file tools are
++confined to the authorized root at the tool boundary, and unsupported roles
++refuse the task instead of inheriting the parent's access.
++"""
++from __future__ import annotations
++
++import json
++import os
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import MagicMock, patch
++
++import pytest
++
++from agent.delegation_provider import DelegationProvider, RESERVED_TASK_PARAMETERS
++from agent.subagents import routes
++from agent.subagents.spawn import _build_child_agent
++from agent.subagents.worker_authority import (
++    WORKER_AUTHORITY_V1,
++    WorkerAuthorityError,
++    authorize_implementation_root,
++    bound_worker_authority,
++    clear_implementation_authorizations,
++    current_path_refusal,
++    resolve_worker_authority,
++    worker_tool_refusal,
++)
++
++
++class _RouteBackend(DelegationProvider):
++    name = "worker-authority-fixture"
++
++    def __init__(self, route):
++        self.route = route
++
++    def route_task(self, task, config):
++        return dict(self.route)
++
++
++def _parent(root: Path | None = None):
++    parent = MagicMock()
++    parent.valid_tool_names = {
++        "web_search", "web_extract", "read_file", "search_files", "write_file", "patch",
++        "terminal", "process_manage", "execute_code", "skill_manage", "skills_list", "manage_connections",
++        "delegate_task", "memory",
++    }
++    parent.session_id = "parent-worker-authority"
++    parent.base_url, parent.api_key, parent.provider = "https://openrouter.ai/api/v1", "parent-key", "openrouter"
++    parent.api_mode, parent.model, parent.platform = "chat_completions", "anthropic/claude-sonnet-4", "cli"
++    parent.request_overrides = {}
++    parent.reasoning_config = {"enabled": True, "effort": "medium"}
++    parent.providers_allowed = parent.providers_ignored = parent.providers_order = parent.provider_sort = None
++    parent._session_db, parent._delegate_depth, parent._active_children = None, 0, []
++    parent.cwd = str(root) if root is not None else None
++    parent.terminal_cwd = None
++    return parent
++
++
++def _resolve(route, parent=None, tasks=None):
++    from agent.subagents.spawn import delegate_task
++
++    parent = parent or _parent()
++    batches = []
++    with (
++        patch("agent.subagents.config._load_config", return_value={}),
++        patch("agent.subagents.routes._active_provider", return_value=_RouteBackend(route)),
++        patch("run_agent.AIAgent", side_effect=lambda **kw: _fake_child(kw)),
++        patch("agent.subagents.spawn._run_batch",
++              side_effect=lambda batch, background: batches.append(batch) or json.dumps({"status": "built"})),
++    ):
++        result = json.loads(delegate_task(tasks=tasks or [{"goal": "inspect the repository"}], parent_agent=parent))
++    return result, batches[0] if batches else None
++
++
++def _fake_child(kwargs):
++    child = MagicMock()
++    child.request_overrides = dict(kwargs.get("request_overrides") or {})
++    child.provider, child.model = kwargs.get("provider"), kwargs.get("model")
++    child.reasoning_config, child.service_tier = kwargs.get("reasoning_config"), kwargs.get("service_tier")
++    child._worker_authority = kwargs.get("worker_authority")
++    return child
++
++
++def test_host_capability_marker_and_model_cannot_name_authority_fields():
++    assert WORKER_AUTHORITY_V1 is True
++    for field in ("execution_profile", "execution_root", "execution_authorized", "worker_authority"):
++        assert field in RESERVED_TASK_PARAMETERS
++        # A model-supplied task field is dropped: only the provider's route can name an execution profile.
++        result, batch = _resolve(
++            {"model": "fixture/model", "base_url": "https://fixture.invalid/v1", "api_key": "fixture-key"},
++            parent=_parent(Path.cwd()),
++            tasks=[{"goal": "model tries authority", field: "web"}],
++        )
++        assert result == {"status": "built"}
++        child = batch.children[0][2]
++        assert child._worker_authority is None
++
++
++def test_web_profile_exposes_only_public_web_tools_separate_from_alias():
++    root = Path.cwd()
++    route = {"label": "any-alias", "execution_profile": "web", "model": "fixture/model",
++             "base_url": "https://fixture.invalid/v1", "api_key": "fixture-key"}
++    authority = resolve_worker_authority("web", None, False, _parent(root))
++    assert authority.allowed_tools == frozenset({"web_search", "web_extract"})
++    assert authority.root is None and authority.writes is False
++    # Alias does not select the profile: the same alias can carry repo_read.
++    repo = resolve_worker_authority("repo_read", str(root), False, _parent(root))
++    assert repo.allowed_tools == frozenset({"read_file", "search_files"})
++    assert repo.root == root.resolve()
++
++
++def test_unsupported_profile_and_unconfirmed_surfaces_refuse_closed():
++    parent = _parent()
++    with pytest.raises(WorkerAuthorityError, match="Unsupported worker execution profile"):
++        resolve_worker_authority("shell_admin", None, False, parent)
++    parent.valid_tool_names = {"web_search", "read_file"}
++    with pytest.raises(WorkerAuthorityError, match="web_extract"):
++        resolve_worker_authority("web", None, False, parent)
++    parent.valid_tool_names = {"web_search", "web_extract"}
++    with pytest.raises(WorkerAuthorityError, match="read_file"):
++        resolve_worker_authority("repo_read", None, False, parent)
++    parent.valid_tool_names = _parent().valid_tool_names
++    with pytest.raises(WorkerAuthorityError, match="authorized root"):
++        resolve_worker_authority("repo_read", None, False, parent)
++
++
++def test_implementation_needs_explicit_authorization_and_a_host_root(tmp_path):
++    parent = _parent(tmp_path)
++    clear_implementation_authorizations()
++    with pytest.raises(WorkerAuthorityError, match="explicitly authorized"):
++        resolve_worker_authority("implementation", str(tmp_path), False, parent)
++    # A provider-supplied boolean alone is not an operator binding.
++    with pytest.raises(WorkerAuthorityError, match="host operator authorization"):
++        resolve_worker_authority("implementation", str(tmp_path), True, parent)
++    authorize_implementation_root(tmp_path)
++    try:
++        authority = resolve_worker_authority("implementation", str(tmp_path), True, parent)
++        assert authority.writes is True
++        assert authority.allowed_tools == frozenset({"read_file", "search_files", "write_file", "patch"})
++        assert "terminal" not in authority.allowed_tools and "execute_code" not in authority.allowed_tools
++        with pytest.raises(WorkerAuthorityError, match="authorized root"):
++            resolve_worker_authority("implementation", None, True, _parent(None))
++    finally:
++        clear_implementation_authorizations()
++
++
++def test_route_resolution_seals_authority_and_refuses_bad_task_alone(tmp_path):
++    inside = tmp_path / "repo"
++    inside.mkdir()
++    (inside / "module.py").write_text("VALUE = 42\n", encoding="utf-8")
++    parent = _parent(inside)
++    good = {"execution_profile": "repo_read", "execution_root": str(inside), "model": "fixture/model",
++            "base_url": "https://fixture.invalid/v1", "api_key": "fixture-key"}
++    result, batch = _resolve(good, parent=parent)
++    assert result == {"status": "built"}
++    child = batch.children[0][2]
++    assert child._worker_authority.profile == "repo_read"
++    assert child._worker_authority.allowed_tools == frozenset({"read_file", "search_files"})
++
++    bad = {"execution_profile": "unknown_role", "model": "fixture/model",
++           "base_url": "https://fixture.invalid/v1", "api_key": "fixture-key"}
++    result, batch = _resolve(bad, parent=_parent(inside))
++    assert "Unsupported worker execution profile" in json.dumps(result)
++    assert batch is None
++
++
++def test_path_boundary_blocks_outside_escape_and_symlinks(tmp_path):
++    root = tmp_path / "repo"
++    root.mkdir()
++    inside = root / "inside.txt"
++    inside.write_text("INSIDE-SECRET-OK\n", encoding="utf-8")
++    outside = tmp_path / "outside.txt"
++    outside.write_text("OUTSIDE-SECRET\n", encoding="utf-8")
++    parent = _parent(root)
++    authority = resolve_worker_authority("repo_read", str(root), False, parent)
++    with bound_worker_authority(authority):
++        assert current_path_refusal(str(inside)) is None
++        assert "OUTSIDE" not in str(current_path_refusal(str(outside)))
++        assert "outside" in str(current_path_refusal(str(outside))) or "authorized root" in str(current_path_refusal(str(outside)))
++        # Traversal out of the root is refused the same way.
++        traversal = root / ".." / "outside.txt"
++        assert current_path_refusal(str(traversal))
++        # Symlink inside the root pointing out is resolved and refused.
++        link = root / "escape.txt"
++        try:
++            os.symlink(outside, link)
++        except (OSError, NotImplementedError):
++            link = None
++        if link is not None:
++            assert current_path_refusal(str(link))
++
++
++def test_worker_tool_refusal_blocks_disallowed_and_unrelated_capabilities(tmp_path):
++    root = tmp_path / "repo"
++    root.mkdir()
++    authority = resolve_worker_authority("repo_read", str(root), False, _parent(root))
++    for name in ("terminal", "process_manage", "execute_code", "write_file", "patch",
++                 "skill_manage", "skills_list", "manage_connections", "delegate_task", "tool_call"):
++        assert worker_tool_refusal(authority, name, {}), name
++    assert worker_tool_refusal(authority, "read_file", {"path": str(root / "a.py")}) is None
++    assert worker_tool_refusal(authority, "search_files", {"path": str(root), "pattern": "x"}) is None
++
++
++def _tool_names(agent):
++    return {tool["function"]["name"] for tool in agent.tools}
++
++
++def _real_parent(home, root):
++    home.mkdir(parents=True, exist_ok=True)
++    (home / "config.yaml").write_text(
++        "prompt_caching:\n  cache_ttl: 5m\nmodel:\n  default: anthropic/claude-sonnet-4.6\n",
++        encoding="utf-8",
++    )
++    from run_agent import AIAgent
++    return AIAgent(
++        api_key="fixture-key", base_url="https://openrouter.ai/api/v1", provider="openrouter",
++        api_mode="chat_completions", model="anthropic/claude-sonnet-4.6", platform="cli", quiet_mode=True,
++        skip_context_files=True, skip_memory=True, save_trajectories=False,
++        enabled_toolsets=["web", "file", "terminal", "skills", "code_execution", "connections"],
++        session_id="parent-real", cwd=str(root),
++    )
++
++
++def test_real_child_exposes_exact_web_and_repo_read_tools(tmp_path, monkeypatch):
++    home = tmp_path / "hermes_home"
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    root = tmp_path / "workspace" / "repo"
++    root.mkdir(parents=True)
++    (root / "module.py").write_text("VALUE = 42\n", encoding="utf-8")
++    (root / "dispatch.py").write_text("DISPATCHED = 42\n", encoding="utf-8")
++    parent = _real_parent(home, root)
++    try:
++        web_auth = resolve_worker_authority("web", None, False, parent)
++        web_child = _build_child_agent(
++            task_index=0, goal="web research", context=None, toolsets=None, model=None,
++            max_iterations=2, task_count=1, parent_agent=parent, worker_authority=web_auth,
++        )
++        try:
++            names = _tool_names(web_child)
++            assert names == {"web_search", "web_extract"}, names
++            assert web_child.valid_tool_names == names
++            assert "terminal" not in names and "read_file" not in names
++        finally:
++            web_child.close()
++
++        repo_auth = resolve_worker_authority("repo_read", str(root), False, parent)
++        child = _build_child_agent(
++            task_index=0, goal="repo research", context=None, toolsets=None, model=None,
++            max_iterations=2, task_count=1, parent_agent=parent, worker_authority=repo_auth,
++        )
++        try:
++            names = _tool_names(child)
++            assert names == {"read_file", "search_files"}, names
++            assert child._worker_authority is repo_auth
++            with bound_worker_authority(child._worker_authority):
++                from tools.builtin.files.tool import read_file_tool, search_tool, write_file_tool
++                from tools.calls import handle_function_call
++                ok = json.loads(read_file_tool(str(root / "module.py"), task_id="worker-test"))
++                assert ok.get("content") and "VALUE = 42" in str(ok.get("content"))
++                denied = read_file_tool(str(tmp_path.parent), task_id="worker-test")
++                assert "outside" in denied.lower() or "authorized root" in denied.lower()
++                assert "content" not in json.loads(denied)
++                searched = json.loads(search_tool("VALUE", target="content", path=str(root), task_id="worker-test"))
++                assert searched.get("matches") or searched.get("content") or searched.get("matches") == []
++                denied_search = search_tool("VALUE", target="content", path=str(tmp_path), task_id="worker-test")
++                assert "outside" in denied_search.lower() or "authorized root" in denied_search.lower()
++                denied_write = write_file_tool(str(root / "new.py"), "x = 1\n", task_id="worker-test")
++                assert "not allowed" in denied_write.lower() or "repo_read" in denied_write.lower()
++                # The same guard sits on the real dispatch entry, not only in a prompt.
++                dispatched = handle_function_call(
++                    "read_file", {"path": str(root / "dispatch.py")}, task_id="worker-test", session_id="worker-test",
++                )
++                assert "DISPATCHED = 42" in dispatched
++                refused_call = handle_function_call(
++                    "write_file", {"path": str(root / "new.py"), "content": "x = 1\n"},
++                    task_id="worker-test", session_id="worker-test",
++                )
++                assert "does not allow tool 'write_file'" in refused_call
++                assert not (root / "new.py").exists()
++                refused_terminal = handle_function_call(
++                    "terminal", {"command": "echo should-not-run"},
++                    task_id="worker-test", session_id="worker-test",
++                )
++                assert "does not allow tool 'terminal'" in refused_terminal
++        finally:
++            child.close()
++    finally:
++        parent.close()
++
++
++def test_real_implementation_child_is_root_confined_and_lacks_shell(tmp_path, monkeypatch):
++    home = tmp_path / "hermes_home"
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    root = tmp_path / "workspace" / "repo"
++    root.mkdir(parents=True)
++    clear_implementation_authorizations()
++    authorize_implementation_root(root)
++    parent = _real_parent(home, root)
++    try:
++        authority = resolve_worker_authority("implementation", str(root), True, parent)
++        child = _build_child_agent(
++            task_index=0, goal="implement", context=None, toolsets=None, model=None,
++            max_iterations=2, task_count=1, parent_agent=parent, worker_authority=authority,
++        )
++        try:
++            names = _tool_names(child)
++            assert names == {"read_file", "search_files", "write_file", "patch"}, names
++            assert "terminal" not in names and "execute_code" not in names and "skill_manage" not in names
++            with bound_worker_authority(child._worker_authority):
++                from tools.builtin.files.tool import write_file_tool
++                ok = json.loads(write_file_tool(str(root / "made.py"), "x = 1\n", task_id="worker-test"))
++                assert not ok.get("error")
++                assert (root / "made.py").read_text(encoding="utf-8") == "x = 1\n"
++                denied = write_file_tool(str(tmp_path / "outside.py"), "x = 1\n", task_id="worker-test")
++                assert "outside" in denied.lower() or "authorized root" in denied.lower()
++                assert not (tmp_path / "outside.py").exists()
++        finally:
++            child.close()
++    finally:
++        parent.close()
++        clear_implementation_authorizations()
+diff --git a/tests/agent/subagents/test_worker_authority_portable_host.py b/tests/agent/subagents/test_worker_authority_portable_host.py
+new file mode 100644
+index 0000000..94ead30
+--- /dev/null
++++ b/tests/agent/subagents/test_worker_authority_portable_host.py
+@@ -0,0 +1,70 @@
++"""Combined portability proof: SC5 optional fields alongside Orchestra parallel/provider_guard."""
++from __future__ import annotations
++
++import time
++from types import SimpleNamespace
++from unittest.mock import patch
++
++from agent.subagents import routes
++from agent.subagents.bound_start import PROVIDER_GUARD_PROOF
++from agent.subagents.orchestra_basalt import GENERIC_PROOF
++from agent.subagents.worker_authority import resolve_worker_authority
++
++
++def test_orchestra_bound_profile_merges_with_parallel_and_provider_guard(tmp_path, monkeypatch):
++    home = tmp_path / "hermes_home"
++    home.mkdir()
++    (home / "config.yaml").write_text("model:\n  default: fixture-model\n", encoding="utf-8")
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    root = tmp_path / "repo"
++    root.mkdir()
++    selector = "custom:orchestra-authority-fixture"
++    config = {
++        "providers": {"orchestra-authority-fixture": {
++            "base_url": "https://child.invalid/v1", "api_key": "fixture-key"}},
++        "delegation": {"backends": {"orchestra": {"resident_engines": {}}}},
++    }
++    proposal = {
++        "revision": 1, "role": "scout", "alias": "fixture", "selector": selector,
++        "model": "Exact/Model", "reasoning_effort": None,
++        "execution_profile": "repo_read", "execution_root": str(root),
++        "parallel": 1, "provider_guard": {"check_availability": False, "limit": 1},
++    }
++    commits = []
++
++    def invoke(method, *args, **kwargs):
++        if method == "propose_bound_start":
++            return proposal
++        if method == "commit_bound_start":
++            _, attempt_id, evidence = args
++            commits.append((attempt_id, list(evidence), kwargs.get("deadline")))
++            return {"attempt_id": attempt_id, "at": 1, "newly_recorded": True}
++        raise AssertionError(method)
++
++    with patch("hermes_cli.runtime_provider.load_config", return_value=config):
++        route = routes._bound_task_route(
++            "orchestra", invoke, {}, lambda requested: {"status": "named", "selector": requested},
++            require_worker_profile=True,
++        )
++        parent = SimpleNamespace(
++            session_id="portable-parent", cwd=str(root), session_cwd=str(root),
++            valid_tool_names={"read_file", "search_files"},
++        )
++        authority = resolve_worker_authority(
++            route.execution_profile, route.execution_root, False, parent, bound=True)
++    try:
++        assert route.execution_profile == "repo_read"
++        assert route.execution_root == str(root)
++        assert route.legacy_unscoped is False
++        assert authority.root == root.resolve()
++        assert authority.allowed_tools == frozenset({"read_file", "search_files"})
++        gate = route.bound_start
++        assert gate.alias_parallel == 1
++        assert gate.provider_guard is not None
++        assert gate.commit(gate.binding.attestation, time.monotonic() + 5)
++        assert len(commits) == 1
++        _, evidence, _ = commits[0]
++        assert PROVIDER_GUARD_PROOF in evidence
++        assert GENERIC_PROOF in evidence
++    finally:
++        route.bound_start.outcome.close()
+diff --git a/tests/hermes_cli/test_bound_child_outcome_observation.py b/tests/hermes_cli/test_bound_child_outcome_observation.py
+index 8678aa0..87057db 100644
+--- a/tests/hermes_cli/test_bound_child_outcome_observation.py
++++ b/tests/hermes_cli/test_bound_child_outcome_observation.py
+@@ -110,7 +110,8 @@ class BoundChildOutcomeTests(unittest.TestCase):
+         with patch("hermes_cli.runtime_provider.load_config", return_value={}), patch(
+                 "hermes_cli.runtime_provider_custom.bind_direct_named_child", return_value=binding):
+             route = _bound_task_route(old.name, _bound_operations(old), {},
+-                                      lambda _: {"status": "named", "selector": selector}, observe=True)
++                                      lambda _: {"status": "named", "selector": selector}, observe=True,
++                                      require_worker_profile=False)
+ 
+         start = route.bound_start
+         with ThreadPoolExecutor(max_workers=1) as executor:
+diff --git a/tests/hermes_cli/test_orchestra_resident_identity.py b/tests/hermes_cli/test_orchestra_resident_identity.py
+index c15036c..bc1cbda 100644
+--- a/tests/hermes_cli/test_orchestra_resident_identity.py
++++ b/tests/hermes_cli/test_orchestra_resident_identity.py
+@@ -95,7 +95,8 @@ class ResidentIdentityTests(unittest.TestCase):
+             self.commits.append(evidence)
+             return {'attempt_id': attempt_id, 'at': 1, 'newly_recorded': True}
+ 
+-        gate = routes._bound_task_route('orchestra', invoke, {}, lambda s: {'status': 'named', 'selector': s}).bound_start
++        gate = routes._bound_task_route('orchestra', invoke, {}, lambda s: {'status': 'named', 'selector': s},
++                                        require_worker_profile=False).bound_start
+         self.addCleanup(gate.outcome.close)
+         http_client = self.enterContext(httpx.Client(trust_env=False))
+         client = self.enterContext(OpenAI(api_key=KEY, base_url=gate.binding.base_url, timeout=2, max_retries=0,
+diff --git a/tools/builtin/files/tool.py b/tools/builtin/files/tool.py
+index d94edac..c4a203d 100644
+--- a/tools/builtin/files/tool.py
++++ b/tools/builtin/files/tool.py
+@@ -673,6 +673,48 @@ def _denied_or_directory_listing(resolved, task_id: str) -> str | None:
+     return None
+ 
+ 
++def _worker_resolved_path_refusal(resolved: Any, *, write: bool = False) -> Optional[str]:
++    try:
++        from agent.subagents.worker_authority import current_path_refusal
++    except Exception:
++        return None
++    return current_path_refusal(resolved, write=write)
++
++
++def _worker_path_refusal_for(path: str, task_id: str, *, write: bool = False) -> Optional[str]:
++    try:
++        from agent.subagents.worker_authority import current_path_refusal, current_worker_authority
++    except Exception:
++        return None
++    if current_worker_authority() is None:
++        return None
++    resolved = _resolve_or_none(path, task_id)
++    if resolved is None:
++        return "Blocked: this worker could not resolve the path inside its authorized root."
++    return current_path_refusal(resolved, write=write)
++
++
++def _worker_filter_search_result(result: Any, task_id: str) -> None:
++    """Drop hits/symlink targets that resolve outside a worker's authorized root."""
++    try:
++        from agent.subagents.worker_authority import current_worker_authority
++    except Exception:
++        return
++    authority = current_worker_authority()
++    if authority is None or authority.root is None:
++        return
++    matches = getattr(result, "matches", None)
++    if isinstance(matches, list):
++        result.matches = [m for m in matches if _worker_resolved_path_refusal(_resolved_match_path(m.path, task_id)) is None]
++    files = getattr(result, "files", None)
++    if isinstance(files, list):
++        result.files = [f for f in files if _worker_resolved_path_refusal(_resolved_match_path(f, task_id)) is None]
++    counts = getattr(result, "counts", None)
++    if isinstance(counts, dict):
++        result.counts = {path: count for path, count in counts.items()
++                         if _worker_resolved_path_refusal(_resolved_match_path(path, task_id)) is None}
++
++
+ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default") -> str:
+     """Read a file with pagination and line numbers.
+ 
+@@ -702,6 +744,8 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT,
+                 "block or produce infinite output.")
+ 
+         _resolved = PurePosixPath(path) if unanchored else _resolve_path_for_task(path, task_id)
++        if (authority_refusal := _worker_resolved_path_refusal(str(_resolved))) is not None:
++            return tool_error(authority_refusal)
+ 
+         # A read on a FIFO/socket blocks until the exec timeout: a self-shipped DoS.
+         if _file_ops_uses_host_paths(_get_file_ops(task_id)):
+@@ -1013,6 +1057,8 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
+     cross-PROFILE guard it was named for no longer exists).
+     """
+     # write_file checks the binary-document guard before the mirror guard.
++    if (authority_refusal := _worker_path_refusal_for(path, task_id, write=True)) is not None:
++        return tool_error(authority_refusal)
+     err = (_check_sensitive_path(path, task_id)
+            or _check_binary_document_write(path, task_id)
+            or _check_protected_instruction_write([path], task_id)
+@@ -1133,6 +1179,9 @@ def patch_tool(mode: str | None = None, path: str | None = None, old_string: str
+         _paths_to_check += collected[0]
+         _content_write_paths += collected[1]
+         _entry_paths = collected[2]
++    for _authority_path in (*_paths_to_check, *_entry_paths):
++        if (authority_refusal := _worker_path_refusal_for(_authority_path, task_id, write=True)) is not None:
++            return tool_error(authority_refusal)
+     precheck_err = _write_precheck_error(_paths_to_check, _content_write_paths, task_id, cross_profile)
+     if precheck_err:
+         return tool_error(precheck_err)
+@@ -1260,6 +1309,8 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
+         block_error = get_read_block_error(resolved_search_path)
+         if block_error:
+             return tool_error(block_error)
++        if (authority_refusal := _worker_resolved_path_refusal(resolved_search_path)) is not None:
++            return tool_error(authority_refusal)
+ 
+         # A missing search root costs two shells (search + parent listing for
+         # "Similar paths"); cache the miss so a retry skips both.
+@@ -1271,6 +1322,7 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
+             pattern=pattern, path=path, target=target, file_glob=file_glob,
+             limit=limit, offset=offset, output_mode=output_mode, context=context, order=order)
+         omitted = _filter_read_blocked_search_results(result, task_id)
++        _worker_filter_search_result(result, task_id)
+         for m in getattr(result, "matches", None) or ():
+             if getattr(m, "content", None):
+                 m.content = redact_sensitive_text(
+diff --git a/tools/calls.py b/tools/calls.py
+index 5c1ccdc..627c7d2 100644
+--- a/tools/calls.py
++++ b/tools/calls.py
+@@ -422,6 +422,9 @@ def handle_function_call(
+     function_name = _LEGACY_TOOL_ALIASES.get(function_name, function_name)
+     ids = CallIds(task_id, session_id, tool_call_id, turn_id, api_request_id, conversation_id)
+     start = time.monotonic()
++    from agent.subagents.worker_authority import worker_tool_refusal_for_current
++    if refusal := worker_tool_refusal_for_current(function_name, function_args):
++        return tool_error(refusal)
+     if refusal := tool_context.hosted_tool_refusal(function_name):
+         # Callers outside the agent loop (execute_code RPC, the session kernel, the MCP bridge,
+         # connector batches) meet the same allowlist before bridges, connectors or the registry.

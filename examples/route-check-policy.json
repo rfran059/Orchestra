@@ -1,0 +1,8 @@
+{
+  "enabled": true,
+  "roles": {"scout": ["primary", "backup"]},
+  "aliases": {
+    "primary": {"provider": "custom:fixture-a", "model": "Fixture-A", "request_limit": 1, "reasoning_effort": "low"},
+    "backup": {"provider": "custom:fixture-b", "model": "Fixture-B", "vision": true}
+  }
+}

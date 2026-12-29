@@ -1,0 +1,5 @@
+# Test-only dependencies. Hermes is not installed in portable CI.
+fastapi==0.168.3
+httpx2==2.18.1
+PyYAML>=6.0.3,<7
+ruamel.yaml>=0.18.6,<0.19

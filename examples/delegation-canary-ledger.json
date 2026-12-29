@@ -1,0 +1,26 @@
+{
+  "schema": "orchestra.canary-ledger.v1",
+  "source": "synthetic",
+  "run_id": "trial-canary",
+  "total_microusd": 16,
+  "charges": [
+    {
+      "request_id": "routeA/req1",
+      "charge_id": "billA-1",
+      "kind": "settled_usd",
+      "microusd": 11
+    },
+    {
+      "request_id": "routeB/req2",
+      "charge_id": "billB-7",
+      "kind": "settled_usd",
+      "microusd": 0
+    },
+    {
+      "request_id": "routeB/req3",
+      "charge_id": "billB-8",
+      "kind": "settled_usd",
+      "microusd": 5
+    }
+  ]
+}

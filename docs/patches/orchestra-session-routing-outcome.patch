@@ -1,0 +1,318 @@
+diff --git a/agent/subagents/routes.py b/agent/subagents/routes.py
+--- a/agent/subagents/routes.py
++++ b/agent/subagents/routes.py
+@@ -33,6 +33,10 @@
+ _PARAM_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+ _BOUND_ALIAS_RE = re.compile(r"[a-z][a-z0-9_-]{0,47}")
+ _BOUND_PROPOSAL_FIELDS = ("revision", "role", "alias", "selector", "model", "reasoning_effort")
++_ORCHESTRA_SESSION_ID = "_orchestra_session_id"
++
++#: Host capability marker: this host supplies trusted session scope to opted-in providers.
++ORCHESTRA_SESSION_ROUTING_V1 = True
+ 
+ 
+ @dataclass
+@@ -344,9 +348,23 @@
+     return {"goal": task.get("goal"), "context": task.get("context"), "index": index, **params}
+ 
+ 
++def _supports_session_routing(provider: Any) -> bool:
++    """Opt-in marker, inspected on the class so non-participating hosted providers incur no RPC."""
++    return callable(getattr(type(provider), "session_routing_v1", None))
++
++
++def _trusted_session_id(parent_agent: Any) -> Optional[str]:
++    """Only the host-owned parent session id is trusted, never a model-supplied field."""
++    value = getattr(parent_agent, "session_id", None)
++    return value if type(value) is str and value else None
++
++
+ def _route_one(provider: DelegationProvider, declared: dict[str, dict[str, Any]], index: int,
+-               task: Mapping[str, Any], config: Mapping[str, Any], named_provider_lookup=None) -> dict[str, Any]:
++               task: Mapping[str, Any], config: Mapping[str, Any], named_provider_lookup=None, *,
++               session_routing: bool = False, session_id: Optional[str] = None) -> dict[str, Any]:
+     payload = _task_payload(provider, declared, index, task, config)
++    if session_routing:
++        payload[_ORCHESTRA_SESSION_ID] = session_id
+     try:
+         if named_provider_lookup is None:
+             route = provider.route_task(payload, config)
+@@ -406,7 +424,8 @@
+     raise DelegationRouteError("The delegation backend does not support the configured bound-start protocol.")
+ 
+ 
+-def _bound_task_route(backend, invoke, payload, lookup, *, observe=False):
++def _bound_task_route(backend, invoke, payload, lookup, *, observe=False,
++                      session_routing=False, session_id=None):
+     from uuid import uuid4
+ 
+     from hermes_cli.runtime_provider import load_config
+@@ -439,6 +458,7 @@
+         raise DelegationRouteError("Invalid bound-start proposal from the delegation backend.")
+     if lookup(selector) != {"status": "named", "selector": selector}:
+         raise DelegationRouteError("Bound child requires a proven named declaration.")
++    commit_document = {**document, _ORCHESTRA_SESSION_ID: session_id} if session_routing else document
+     binding = bind_direct_named_child(load_config(), selector, model)
+     attempt_id = uuid4().hex
+     observer = None
+@@ -485,7 +505,7 @@
+             if not observer.commit_started():
+                 return False
+             method = "commit_bound_start_observed_v1"
+-        receipt = invoke(method, document, attempt_id, list(attestation), deadline=deadline)
++        receipt = invoke(method, commit_document, attempt_id, list(attestation), deadline=deadline)
+         return valid_receipt(receipt, newly_recorded=True)
+ 
+     return TaskRoute({"provider": "custom", "model": model}, {}, reasoning_effort=effort, label=alias,
+@@ -542,15 +562,21 @@
+     routes: list[TaskRoute] = []
+     # Inspect the class so non-participating hosted providers incur no getattr RPC.
+     supports_lookup = callable(getattr(type(provider), "route_task_with_named_provider_lookup", None))
++    session_routing = _supports_session_routing(provider)
++    session_id = _trusted_session_id(parent_agent) if session_routing else None
+     scope = _named_provider_lookup_scope() if bound or supports_lookup else contextlib.nullcontext()
+     with scope as lookup:
+         for i, task in enumerate(task_list):
+             try:
+                 if invoke_bound is not None:
+                     payload = _task_payload(provider, declared, i, task, {}, bound=True)
+-                    routes.append(_bound_task_route(backend, invoke_bound, payload, lookup, observe=observe))
++                    if session_routing:
++                        payload[_ORCHESTRA_SESSION_ID] = session_id
++                    routes.append(_bound_task_route(backend, invoke_bound, payload, lookup, observe=observe,
++                                                    session_routing=session_routing, session_id=session_id))
+                     continue
+-                route = _route_one(provider, declared, i, task, config, lookup)
++                route = _route_one(provider, declared, i, task, config, lookup,
++                                   session_routing=session_routing, session_id=session_id)
+                 _check_backend_effort(i, route, config)
+                 request = {name: task[name] for name in declared if task.get(name) is not None}
+                 task_route = _route_to_task_route(route, parent_agent, cache, config, provider.name)
+diff --git a/tests/agent/subagents/test_session_routing_host.py b/tests/agent/subagents/test_session_routing_host.py
+new file mode 100644
+--- /dev/null
++++ b/tests/agent/subagents/test_session_routing_host.py
+@@ -0,0 +1,223 @@
++"""Trusted session scope reaches only providers that opt into session_routing_v1."""
++import time
++from types import SimpleNamespace
++from unittest import TestCase
++from unittest.mock import patch
++
++from agent.delegation_provider import DelegationProvider
++from agent.delegation_registry import register_provider, restore_registration
++from agent.subagents import routes
++from hermes_constants import hermes_home_key
++
++_SELECTOR = "custom:session-fixture"
++_SCOPE = "_orchestra_session_id"
++_PROVIDER_CONFIG = {"providers": {"session-fixture": {
++    "base_url": "https://child.invalid/v1", "api_key": "fixture-session-key"}}}
++
++
++class _LegacyUnbound(DelegationProvider):
++    name = "session-legacy-fixture"
++
++    def __init__(self):
++        self.tasks = []
++
++    def session_routing_v1(self):
++        raise AssertionError("capability marker must be detected without being called")
++
++    def task_parameters(self, config):
++        return {"alias": {"type": "string"}}
++
++    def route_task(self, task, config):
++        self.tasks.append(dict(task))
++        return {}
++
++
++class _NamedUnbound(_LegacyUnbound):
++    name = "session-named-fixture"
++
++    def route_task(self, task, config):
++        raise AssertionError("the named lookup path must be used when the provider offers it")
++
++    def route_task_with_named_provider_lookup(self, task, lookup):
++        self.tasks.append(dict(task))
++        return {}
++
++
++class _PlainProvider(DelegationProvider):
++    name = "session-plain-fixture"
++
++    def __init__(self):
++        self.tasks = []
++
++    def route_task(self, task, config):
++        self.tasks.append(dict(task))
++        return {}
++
++
++class _BoundProvider(DelegationProvider):
++    name = "session-bound-fixture"
++
++    def __init__(self):
++        self.proposed = []
++        self.committed = []
++        self.receipts = []
++        self.outcomes = []
++
++    def session_routing_v1(self):
++        raise AssertionError("capability marker must be detected without being called")
++
++    def task_parameters(self, config):
++        return {"alias": {"type": "string"}}
++
++    def route_task(self, task, config):
++        raise AssertionError("the bound path must use propose_bound_start")
++
++    def propose_bound_start(self, task, lookup):
++        self.proposed.append(dict(task))
++        return {"revision": 0, "role": "scout", "alias": "fixture-alias", "selector": _SELECTOR,
++                "model": "Exact/Model", "reasoning_effort": None}
++
++    def commit_bound_start(self, proposal, attempt_id, attestation):
++        self.committed.append(("commit_bound_start", dict(proposal)))
++        return {"attempt_id": attempt_id, "at": 1, "newly_recorded": True}
++
++    def commit_bound_start_observed_v1(self, proposal, attempt_id, attestation):
++        self.committed.append(("commit_bound_start_observed_v1", dict(proposal)))
++        return {"attempt_id": attempt_id, "at": 1, "newly_recorded": True}
++
++    def read_bound_start_receipt(self, proposal, attempt_id, attestation):
++        self.receipts.append(dict(proposal))
++        return {"attempt_id": attempt_id, "at": 1, "newly_recorded": False}
++
++    def record_bound_child_outcome_v1(self, attempt_id, outcome):
++        self.outcomes.append((attempt_id, outcome))
++
++
++def _parent(session_id):
++    return SimpleNamespace(session_id=session_id, model="fixture-model", request_overrides=None,
++                           _fallback_chain=None, _delegation_backend=None)
++
++
++class SessionRoutingHostTests(TestCase):
++    def register(self, provider):
++        scope = hermes_home_key()
++        register_provider(provider, scope=scope)
++        self.addCleanup(restore_registration, provider.name, provider, None, scope=scope)
++
++    def test_host_exports_the_capability_marker(self):
++        self.assertIs(routes.ORCHESTRA_SESSION_ROUTING_V1, True)
++
++    def test_opted_in_unbound_named_and_legacy_receive_only_the_trusted_session(self):
++        for cls in (_LegacyUnbound, _NamedUnbound):
++            with self.subTest(provider=cls.__name__):
++                provider = cls()
++                self.register(provider)
++                config = {"backend": provider.name}
++                with patch("hermes_cli.runtime_provider.load_config", return_value={}):
++                    resolved, error = routes.resolve_task_routes(
++                        [{"goal": "work", "alias": "worker"}], config, _parent("trusted-session"))
++                    self.assertIsNone(error)
++                    route, = resolved
++                    self.assertIsNone(route.error, route.error)
++                    self.assertEqual("trusted-session", provider.tasks[0][_SCOPE])
++                    self.assertEqual("work", provider.tasks[0]["goal"])
++
++                    provider.tasks.clear()
++                    resolved, error = routes.resolve_task_routes(
++                        [{"goal": "work", "alias": "worker"}], config, _parent(None))
++                    self.assertIsNone(error)
++                    route, = resolved
++                    self.assertIsNone(route.error, route.error)
++                    self.assertIsNone(provider.tasks[0][_SCOPE])
++
++    def test_model_supplied_session_field_is_refused_before_routing(self):
++        provider = _LegacyUnbound()
++        self.register(provider)
++        config = {"backend": provider.name}
++        for field in (_SCOPE, "session_id"):
++            with self.subTest(field=field):
++                resolved, error = routes.resolve_task_routes(
++                    [{"goal": "work", "alias": "worker", field: "attacker"}], config, _parent("trusted-session"))
++                self.assertIsNone(error)
++                route, = resolved
++                self.assertIsNotNone(route.error)
++                self.assertIn(field, route.error)
++                self.assertEqual([], provider.tasks)
++
++    def test_unrelated_provider_receives_an_unchanged_payload(self):
++        provider = _PlainProvider()
++        self.register(provider)
++        resolved, error = routes.resolve_task_routes(
++            [{"goal": "work"}], {"backend": provider.name}, _parent("trusted-session"))
++        self.assertIsNone(error)
++        route, = resolved
++        self.assertIsNone(route.error, route.error)
++        self.assertEqual({"goal": "work", "context": None, "index": 0}, provider.tasks[0])
++        self.assertNotIn(_SCOPE, provider.tasks[0])
++
++    def _bound_config(self, provider, *, observe=False):
++        entry = {"admission_protocol": "bound-start-v1"}
++        if observe:
++            entry["observe_bound_child_outcomes"] = True
++        return {"backend": provider.name, "backends": {provider.name: entry}}
++
++    def test_bound_proposal_and_commit_receive_trusted_session_while_receipt_lookup_is_unchanged(self):
++        provider = _BoundProvider()
++        self.register(provider)
++        with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++            for observe in (False, True):
++                with self.subTest(observe=observe):
++                    provider.proposed.clear(), provider.committed.clear()
++                    provider.receipts.clear(), provider.outcomes.clear()
++                    resolved, error = routes.resolve_task_routes(
++                        [{"goal": "bound work", "alias": "worker"}], self._bound_config(provider, observe=observe),
++                        _parent("trusted-session"))
++                    self.assertIsNone(error)
++                    route, = resolved
++                    self.assertIsNone(route.error, route.error)
++                    self.assertEqual("trusted-session", provider.proposed[0][_SCOPE])
++
++                    start = route.bound_start
++                    self.assertTrue(start.commit(start.binding.attestation, time.monotonic() + 5))
++                    method, document = provider.committed[-1]
++                    expected = "commit_bound_start_observed_v1" if observe else "commit_bound_start"
++                    self.assertEqual(expected, method)
++                    self.assertEqual("trusted-session", document[_SCOPE])
++                    self.assertEqual(set(routes._BOUND_PROPOSAL_FIELDS) | {_SCOPE}, set(document))
++
++                    if observe:
++                        start.outcome.close()  # triggers receipt recovery for never_started
++                        deadline = time.monotonic() + 2
++                        while not provider.outcomes and time.monotonic() < deadline:
++                            time.sleep(0.01)
++                        self.assertEqual(1, len(provider.receipts))
++                        self.assertEqual(set(routes._BOUND_PROPOSAL_FIELDS), set(provider.receipts[0]))
++                        self.assertNotIn(_SCOPE, provider.receipts[0])
++                        self.assertEqual(1, len(provider.outcomes))
++
++    def test_bound_spoofed_session_is_refused_before_proposal(self):
++        provider = _BoundProvider()
++        self.register(provider)
++        with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++            resolved, error = routes.resolve_task_routes(
++                [{"goal": "bound work", "alias": "worker", _SCOPE: "attacker"}],
++                self._bound_config(provider), _parent("trusted-session"))
++        self.assertIsNone(error)
++        route, = resolved
++        self.assertIsNotNone(route.error)
++        self.assertIn("bound-start", route.error)
++        self.assertEqual([], provider.proposed)
++
++    def test_bound_missing_trusted_session_sends_null(self):
++        provider = _BoundProvider()
++        self.register(provider)
++        with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++            resolved, error = routes.resolve_task_routes(
++                [{"goal": "bound work", "alias": "worker"}], self._bound_config(provider), _parent(None))
++        self.assertIsNone(error)
++        route, = resolved
++        self.assertIsNone(route.error, route.error)
++        self.assertEqual(None, provider.proposed[0][_SCOPE])
++        start = route.bound_start
++        self.assertTrue(start.commit(start.binding.attestation, time.monotonic() + 5))
++        self.assertEqual(None, provider.committed[-1][1][_SCOPE])

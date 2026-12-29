@@ -1,0 +1,33 @@
+{
+  "schema": "orchestra.handoff-packet-plan.v1",
+  "task": "Checkout handoff packet",
+  "scope": "Bounded checkout-only handoff for the nominated commit range; changed path names and statuses only.",
+  "checks": [
+    {
+      "name": "Handoff packet unit tests",
+      "status": "pass",
+      "evidence": "evidence/handoff-packet/unittest.log",
+      "reason": "Caller reports the focused test file passed on this checkout."
+    },
+    {
+      "name": "Full project check suite",
+      "status": "unverified",
+      "evidence": null,
+      "reason": "Not run for this slice; a fresh full-suite run is still required before any release claim."
+    },
+    {
+      "name": "Native Desktop trial",
+      "status": "blocked",
+      "evidence": "evidence/handoff-packet/native-trial-request.md",
+      "reason": "Needs separate operator approval before any native install or routing change."
+    }
+  ],
+  "decisions": [
+    {
+      "question": "Should the successor candidate be installed for a supervised native trial?",
+      "reason": "Installation and live activation remain operator-held decisions.",
+      "evidence": "evidence/handoff-packet/candidate-receipt.json"
+    }
+  ],
+  "next_action": "Review this packet, run the full check suite on the exact candidate, and decide separately whether to install it."
+}

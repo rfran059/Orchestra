@@ -1,0 +1,44 @@
+{
+  "waivers": [
+    {
+      "file": "docs/patches/orchestra-basalt.patch",
+      "rule": "secret-assignment",
+      "reason": "Synthetic loopback fixture credential in an embedded Hermes test, not a real secret."
+    },
+    {
+      "file": "tests/test_host_smoke.py",
+      "rule": "secret-assignment",
+      "reason": "Synthetic loopback fixture credential in a mocked config snapshot, not a real secret."
+    },
+    {
+      "file": "docs/patches/orchestra-session-routing-outcome.patch",
+      "rule": "secret-assignment",
+      "reason": "Synthetic credential in the embedded session-routing regression fixture."
+    },
+    {
+      "file": "docs/patches/orchestra-session-routing.patch",
+      "rule": "secret-assignment",
+      "reason": "Synthetic credential in the embedded session-routing regression fixture."
+    },
+    {
+      "file": "docs/patches/orchestra-worker-authority-no-tools.patch",
+      "rule": "secret-assignment",
+      "reason": "Synthetic credentials in embedded no-tools worker tests with network access blocked."
+    },
+    {
+      "file": "docs/patches/orchestra-worker-authority.patch",
+      "rule": "secret-assignment",
+      "reason": "Synthetic credentials in embedded worker authority test fixtures."
+    },
+    {
+      "file": "docs/patches/orchestra-worker-supervision.patch",
+      "rule": "secret-assignment",
+      "reason": "Synthetic credential in an embedded worker supervision test fixture."
+    },
+    {
+      "file": "tests/test_work_mode_host.py",
+      "rule": "secret-assignment",
+      "reason": "Synthetic credentials in isolated worker runtime cases with outbound sockets blocked."
+    }
+  ]
+}

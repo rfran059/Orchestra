@@ -721,5 +721,67 @@ class BlockAndResumeTests(unittest.TestCase):
         )
 
 
+class JudgeVerdictTests(unittest.TestCase):
+    def verdict(self, **overrides):
+        record = {"artifact": "src/example.py", "revision": 4, "decision": "pass",
+                  "report_digest": "a" * 64, "reviewed_version": 2, "recorded_by": "operator"}
+        record.update(overrides)
+        return record
+
+    def test_judge_record_shape_and_scope_are_strict(self):
+        self.assertEqual("pass", workflow._judge_decision(self.verdict(), "src/example.py", 4))
+        bad_records = [
+            None, [], "pass", {key: value for key, value in self.verdict().items() if key != "decision"},
+            {**self.verdict(), "extra": True}, self.verdict(artifact="other.py"),
+            self.verdict(revision=5), self.verdict(revision=True), self.verdict(recorded_by="agent"),
+            self.verdict(recorded_by="host"), self.verdict(reviewed_version=0),
+            self.verdict(reviewed_version=-1), self.verdict(reviewed_version=True),
+            self.verdict(report_digest="A" * 64), self.verdict(report_digest="a" * 63),
+            self.verdict(report_digest="g" * 64), self.verdict(report_digest=None),
+            self.verdict(decision="approved"), self.verdict(decision=None),
+        ]
+        for record in bad_records:
+            with self.subTest(record=record), self.assertRaises(WorkflowError):
+                workflow._judge_decision(record, "src/example.py", 4)
+
+    def test_operator_verdict_gates_approval_and_negative_verdicts_block_resume(self):
+        review = to_review("feature")
+        for actor in ("agent", "host"):
+            with self.subTest(actor=actor), self.assertRaisesRegex(WorkflowError, "Only an operator"):
+                transition(review, "record_judge_verdict", actor=actor, judge_verdict=self.verdict())
+        with self.assertRaisesRegex(WorkflowError, "Invalid judge verdict record"):
+            transition(review, "record_judge_verdict", actor="operator", judge_verdict=None)
+        passed = transition(review, "record_judge_verdict", actor="operator", judge_verdict=self.verdict())
+        self.assertEqual("review", passed["state"])
+        self.assertEqual(self.verdict(), passed["evidence"]["judge_verdict"])
+        self.assertIsNone(passed["evidence"]["approval"])
+        self.assertEqual("ready", transition(passed, "approve", actor="operator")["state"])
+        with self.assertRaisesRegex(WorkflowError, "only be recorded once"):
+            transition(passed, "record_judge_verdict", actor="operator", judge_verdict=self.verdict())
+        with self.assertRaisesRegex(WorkflowError, "Judge verdict data"):
+            transition(passed, "approve", actor="operator", judge_verdict=self.verdict())
+
+        for decision in ("rework", "stop"):
+            with self.subTest(decision=decision):
+                blocked = transition(review, "record_judge_verdict", actor="operator",
+                                     judge_verdict=self.verdict(decision=decision))
+                self.assertEqual(("blocked", "review"), (blocked["state"], blocked["blocked_from"]))
+                self.assertEqual(decision, blocked["evidence"]["judge_verdict"]["decision"])
+                with self.assertRaisesRegex(WorkflowError, "only be recorded once"):
+                    transition(blocked, "record_judge_verdict", actor="operator",
+                               judge_verdict=self.verdict(decision="pass"))
+                with self.assertRaisesRegex(WorkflowError, "negative judge verdict"):
+                    transition(blocked, "resume", actor="operator")
+                with self.assertRaisesRegex(WorkflowError, "cannot approve"):
+                    transition(blocked, "approve", actor="operator")
+                if decision == "stop":
+                    with self.assertRaisesRegex(WorkflowError, "archive it"):
+                        transition(blocked, "revise", updated_artifact="other.py")
+                else:
+                    revised = transition(blocked, "revise", updated_artifact="other.py")
+                    self.assertEqual("building", revised["state"])
+                    self.assertNotIn("judge_verdict", revised["evidence"])
+
+
 if __name__ == "__main__":
     unittest.main()

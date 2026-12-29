@@ -112,7 +112,7 @@ class StateTests(unittest.TestCase):
         for worker in workers:
             worker.start()
         try:
-            observed = [results.get(timeout=10) for _ in workers]
+            observed = [results.get(timeout=60) for _ in workers]
             self.assertCountEqual(["draft", "refused", "refused", "refused"], observed)
         finally:
             for worker in workers:

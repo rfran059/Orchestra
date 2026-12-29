@@ -3,10 +3,12 @@ name: workflow
 description: Use for evidence-led software work with Orchestra.
 ---
 
-# Orchestra workflow
+Follow `AGENTS.md`. Minor work: edit, check, report. Give `work_setup` meaningful `steps`; merge and read `todo_list` for 3+. Put scope, proof and stop rules in `goal_text`; for major work include it verbatim in the plan and repeat setup after approval. Give the exact `/goal` fallback if needed.
 
-Use `orchestra_workflow` with `catalog` on demand. Choose the smallest matching workflow. Record an artifact fingerprint before asking an operator to attest a check. When the artifact changes, revise the run and gather fresh evidence. A model's report is not an attestation.
+Major: `work_setup` with `project`. List tasks, resolve design questions in chat, then `plan_draft` scope, tasks, authority and proof in `artifact_text`; add `project_name` for new projects. If `judge_required`, use `plan_judge` or `/orchestra plan review VERSION` for hosted consent. Show the plan/verdict; request `/orchestra plan approve VERSION`. When ready, `plan_scaffold` new projects; read context before delegating. Revise and reapprove material changes. Verify and `plan_finish`.
 
-Delegate only work with a clear deliverable: goal, scope, needed context and observable acceptance. Use disjoint ownership for parallel edits; a reviewer does not own the implementation. Pick roles by task, not by a memorized model name. Put exact source locations in child results instead of pasting full files into the parent. For native images set `vision_required: true`.
+Evidence: `catalog`, `create`, `start`, `submit`, `complete`. `judge` needs exact text and consent. No Judge pass grants authority.
 
-A check can pass, fail, be unverified or be blocked. Describe what ran and what remains unverified. `ready` is a workflow state, not authorization for a commit, push, deployment or merge. Do not record the operator's attestation or approval on their behalf.
+Keep at least one concrete task for yourself; name it and do it while workers run. If none overlaps, work solo. Delegate disjoint scopes with proof; set `vision_required` for images. Report checks and gaps.
+
+AFK: when active, defer unsettled items via `afk` with `artifact_text` `defer: ITEM`; do authorized ready work. At completion or when none remains, call `afk` with `complete` or `blocked` in `artifact_text` and report the returned queue. Never assume consent.

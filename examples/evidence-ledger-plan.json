@@ -1,0 +1,29 @@
+{
+  "schema": "orchestra.evidence-ledger-plan.v1",
+  "entries": [
+    {
+      "id": 1,
+      "kind": "decision",
+      "summary": "Keep routing disabled in the isolated trial",
+      "evidence": "evidence/O144-supervised-trial-results.md",
+      "result": "observed",
+      "actor": "operator"
+    },
+    {
+      "id": 2,
+      "kind": "check",
+      "summary": "Exact candidate receipt matches",
+      "evidence": "evidence/o145-o146-exact-candidate-r2.log",
+      "result": "pass",
+      "actor": "operator"
+    },
+    {
+      "id": 3,
+      "kind": "gap",
+      "summary": "Trial alias add and edit persistence still needs native confirmation",
+      "evidence": "docs/handoff.md",
+      "result": "pending",
+      "actor": "operator"
+    }
+  ]
+}

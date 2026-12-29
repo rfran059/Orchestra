@@ -17,7 +17,7 @@
 3. **Bounded configuration:** `engine/policy.py` rejects unknown fields, URL/credential-shaped values, unsafe identifiers and out-of-range values; aliases are explicit provider/model chains; routing defaults disabled; unknown role chains are rejected; no network discovery in policy.
 4. **Bounded admissions:** `engine/state.py` checks vision, context and rolling usage within one immediate SQLite transaction; admission caps are explicit; failure refuses instead of selecting an unlisted fallback; events store metadata only.
 5. **Queryable operator panel:** Desktop reads normalized, bounded server data; settings changes use CAS revision save and verified readback; drafts survive refresh and stale drafts are locked.
-6. **Small runtime surface:** one tool schema, one skill, five task-level fields in Orchestra's brief, no bundled skill catalog.
+6. **Small runtime surface:** one tool schema, one skill, and optional per-task routing fields; no bundled skill catalog.
 
 ## Deferred or rejected
 
@@ -29,4 +29,4 @@
 
 ## Open verification before activation
 
-The checkout was verified with local unit tests, isolated host registration/auth smoke, real React server rendering, and a cross-language live API-to-panel probe. Still unverified outside this workspace: a real provider call through Orchestra in the active gateway, a real Desktop click-through under a supervised user session, and the remote CI run after push. See [../progress.md](../progress.md).
+The [checkout harness](../harness.md) runs project checks without adding always-loaded skill text. Local checks exercise policy parity, failure injection, real-React rendering, and Hermes plugin-host IPC. A disposable native Desktop trial verified authenticated save/readback with routing off. See [progress and evidence](../progress.md#disposable-native-desktop-trial) for the tested scope and the checks still open before live activation.

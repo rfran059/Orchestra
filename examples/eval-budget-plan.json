@@ -1,0 +1,25 @@
+{
+  "schema": "orchestra.eval-budget-plan.v1",
+  "gate": "python -B -m scripts.delegation_pilot grade pilot runs.json",
+  "limits": {"calls": 200, "elapsed_ms": 600000, "cost_microusd": 5000000},
+  "purposes": [
+    {
+      "id": "answer",
+      "calls": {"value": 100, "basis": "estimated"},
+      "elapsed_ms": {"value": 300000, "basis": "estimated"},
+      "cost_microusd": {"value": 2000000, "basis": "estimated"}
+    },
+    {
+      "id": "judge",
+      "calls": {"value": 50, "basis": "metered"},
+      "elapsed_ms": {"value": 100000, "basis": "metered"},
+      "cost_microusd": {"value": 500000, "basis": "metered"}
+    },
+    {
+      "id": "retry",
+      "calls": {"value": null, "basis": "unknown"},
+      "elapsed_ms": {"value": null, "basis": "unknown"},
+      "cost_microusd": {"value": null, "basis": "unknown"}
+    }
+  ]
+}

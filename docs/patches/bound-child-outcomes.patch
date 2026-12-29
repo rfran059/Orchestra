@@ -1,0 +1,909 @@
+diff --git a/agent/delegation_provider.py b/agent/delegation_provider.py
+index 68faba0ea372f47805f1212ce79fdc5fdf91d7f2..31bc1da9c498b8231747e842fa53145808c5e82c 100644
+--- a/agent/delegation_provider.py
++++ b/agent/delegation_provider.py
+@@ -69,6 +69,7 @@ ROUTE_KEYS = frozenset({
+
+
+ BOUND_START_METHODS = ("propose_bound_start", "commit_bound_start", "read_bound_start_receipt")
++BOUND_OUTCOME_METHODS = ("commit_bound_start_observed_v1", "record_bound_child_outcome_v1")
+
+
+ class DelegationRouteError(ValueError):
+diff --git a/agent/subagents/bound_outcome.py b/agent/subagents/bound_outcome.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..43a929f85f33f472526b7c204a9b275513416694
+--- /dev/null
++++ b/agent/subagents/bound_outcome.py
+@@ -0,0 +1,105 @@
++"""Host-private evidence for one admission; never grants execution."""
++from contextvars import copy_context
++from threading import BoundedSemaphore, Lock, Thread
++from typing import Callable
++
++_OUTCOME_SLOTS = BoundedSemaphore(8)
++
++
++def start_outcome_delivery(send: Callable[[], None]) -> None:
++    """A stalled or unavailable observer must not delay a child or grow an unbounded queue."""
++    if not _OUTCOME_SLOTS.acquire(blocking=False):
++        return
++    context = copy_context()
++
++    def deliver():
++        try:
++            context.run(send)
++        except Exception:
++            pass  # Missing evidence remains unknown; never disclose provider exceptions.
++        finally:
++            _OUTCOME_SLOTS.release()
++
++    try:
++        Thread(target=deliver, daemon=True, name="bound-child-outcome").start()
++    except RuntimeError:
++        _OUTCOME_SLOTS.release()
++
++
++def _disposition(result):
++    if not isinstance(result, dict):
++        return "failed"
++    if result.get("interrupted") is True:
++        return "interrupted"
++    if result.get("failed") is True or result.get("error"):
++        return "failed"
++    reason = result.get("turn_exit_reason")
++    if type(reason) is not str:
++        return "failed"
++    # Do not trust completed=True alone: vetoes and other early exits also finalize a transcript.
++    normal = reason in ("text_response(finish_reason=stop)", "text_response(finish_reason=length)")
++    return "completed" if normal else "failed"
++
++
++class BoundChildOutcome:
++    """Publish only after launch/retry is closed and every witnessed turn has unwound."""
++
++    def __init__(self, publish: Callable[[str], None]):
++        self._publish = publish
++        self._lock = Lock()
++        self._started = False
++        self._closed = False
++        self._active = 0
++        self._terminal = None
++
++    def commit_started(self) -> bool:
++        with self._lock:
++            if self._closed or self._started:
++                return False
++            self._started = True
++            return True
++
++    def run(self, conversation, **kwargs):
++        with self._lock:
++            if self._closed:
++                raise RuntimeError("Bound child execution has already closed.")
++            self._active += 1
++        terminal = "failed"
++        try:
++            result = conversation(**kwargs)
++            terminal = _disposition(result)
++            return result
++        finally:
++            with self._lock:
++                self._active -= 1
++                self._terminal = terminal
++                publish, outcome = self._take_notice()
++            if publish is not None:
++                publish(outcome)
++
++    def close(self):
++        with self._lock:
++            self._closed = True
++            publish, outcome = self._take_notice()
++        if publish is not None:
++            publish(outcome)
++
++    def _take_notice(self):
++        if self._closed and not self._active and self._started:
++            publish, self._publish = self._publish, None
++            return publish, self._terminal or "never_started"
++        return None, None
++
++
++def observed_bound_conversation(child, **kwargs):
++    observer = bound_child_observer(child)
++    if observer is None:
++        return child.run_conversation(**kwargs)
++    return observer.run(child.run_conversation, **kwargs)
++
++
++def bound_child_observer(child):
++    from agent.subagents.bound_start import BoundChildStart
++
++    gate = getattr(child, "__dict__", {}).get("_delegate_bound_start")
++    return gate.outcome if type(gate) is BoundChildStart else None
+diff --git a/agent/subagents/bound_start.py b/agent/subagents/bound_start.py
+index ad697d05554a3e86a6367abefc636843c68ed57c..c16d3092833e3d6d18493a5ab841457973f3ec3d 100644
+--- a/agent/subagents/bound_start.py
++++ b/agent/subagents/bound_start.py
+@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Callable
+ from agent.deadline import run_bounded_sync
+
+ if TYPE_CHECKING:
++    from agent.subagents.bound_outcome import BoundChildOutcome
+     from hermes_cli.runtime_provider_custom import DirectNamedChildBinding
+
+ _ADMISSION_TIMEOUT_S = 8.0
+@@ -32,6 +33,7 @@ def _commit_with_capacity(commit, attestation, deadline):
+ class BoundChildStart:
+     binding: DirectNamedChildBinding
+     commit: Callable[[tuple[str, str, str], float], bool] | None = field(repr=False)
++    outcome: BoundChildOutcome | None = field(default=None, repr=False, compare=False)
+     _lock: Lock = field(default_factory=Lock, init=False, repr=False)
+
+     def refusal(self, child) -> str | None:
+diff --git a/agent/subagents/child_run.py b/agent/subagents/child_run.py
+index fc0bca0e6e77e10f3c2d9a6b3377a4faca540d8f..3ac5eed91025dccad32749f6faa37171cb9d0fe1 100644
+--- a/agent/subagents/child_run.py
++++ b/agent/subagents/child_run.py
+@@ -19,6 +19,7 @@ from agent.session_activity import format_iteration_progress
+ from dataclasses import dataclass, field
+ from tools.builtin.files import state as file_state
+ from agent.subagents.config import _get_child_timeout, _get_subagent_approval_callback, _get_worktree_isolation
++from agent.subagents.bound_outcome import bound_child_observer, observed_bound_conversation
+ from agent.subagents.progress import _quiet, _resolve_workspace_hint, _safe_progress
+ from agent.subagents.registry import (
+     _capture_gateway_steer_authority, _close_subagent_steering, _mark_subagent_resumable, _register_subagent,
+@@ -663,7 +664,7 @@ def _validate_child_output_schema(
+             str(getattr(child, "session_id", "") or ""), delegation_id=_kernel_owner_session_id(child),
+         ):
+             _retry_prompt = append_output_contract(build_retry_message(_schema_errors), _output_schema)
+-            _retry_result = child.run_conversation(
++            _retry_result = observed_bound_conversation(child,
+                 user_message=_retry_prompt,
+                 task_id=child_task_id,
+                 stream_callback=relay_child_text, conversation_history=_history,
+@@ -957,6 +958,7 @@ class _ChildRun:
+     wall_start: float = 0.0
+     parent_reads_snapshot: list = field(default_factory=list)
+     deferred_future: Any = None
++    outcome_future: Any = field(default=None, init=False, repr=False)
+     turn_exit_reason: Optional[str] = None  # the child turn's own exit reason (who stopped it)
+     final_entry: Optional[dict[str, Any]] = None
+
+@@ -1134,11 +1136,13 @@ class _ChildRun:
+             with child_profile_scope(child), delegated_child_context(
+                 str(getattr(child, "session_id", "") or ""), delegation_id=_kernel_owner_session_id(child),
+             ):
+-                return child.run_conversation(
++                return observed_bound_conversation(child,
+                     user_message=user_message, task_id=self.child_task_id, stream_callback=self.relay_text, **resume,
+                 )
+
+         future = executor.submit(contextvars.copy_context().run, _run_with_thread_capture)
++        if bound_child_observer(child) is not None:
++            self.outcome_future = future
+         # One wait covers both ways out: the worker finishing, or the heartbeat's stale verdict.
+         # Without the second, a worker wedged after its final answer holds a finite (-Q / Bot Chat
+         # one-shot) turn — and its session lease — forever, since that runtime has no gateway
+@@ -1334,6 +1338,12 @@ class _ChildRun:
+         interrupt list → close the child (unless a timed-out worker still owns it) → pop the child's Relay scope if
+         no turn is active."""
+         child = self.child
++        observer = bound_child_observer(child)
++        if observer is not None:
++            if self.outcome_future is None:
++                observer.close()
++            else:
++                self.outcome_future.add_done_callback(lambda _: observer.close())
+         heartbeat.stop()
+
+         # Safe even if the child was never registered (ID missing on test doubles).
+diff --git a/agent/subagents/routes.py b/agent/subagents/routes.py
+index ee25dea3b7f03bb49e85bc01cb16cb6ebd9d7d3e..33da1384f6c935c0240266073f89ef4f7ed11786 100644
+--- a/agent/subagents/routes.py
++++ b/agent/subagents/routes.py
+@@ -10,17 +10,21 @@ never touches the lifecycle; this module is the whole contract between the two.
+ from __future__ import annotations
+
+ import contextlib
++import contextvars
+ import json
+ import logging
+ import re
++import time
+ from dataclasses import dataclass, field, replace
+ from pathlib import Path
+ from typing import Any, Iterator, Mapping, Optional
+
+ from agent.delegation_provider import (
+-    BOUND_START_METHODS, RESERVED_TASK_PARAMETERS, ROUTE_KEYS, DelegationProvider, DelegationRouteError,
++    BOUND_OUTCOME_METHODS, BOUND_START_METHODS, RESERVED_TASK_PARAMETERS, ROUTE_KEYS,
++    DelegationProvider, DelegationRouteError,
+ )
+ from hermes_cli.fallback_config import get_fallback_chain
++from agent.subagents.bound_outcome import BoundChildOutcome, start_outcome_delivery
+ from agent.subagents.bound_start import BoundChildStart
+ from agent.subagents.config import _resolve_delegation_credentials
+
+@@ -377,11 +381,32 @@ def _bound_operations(provider):
+             except Exception:
+                 raise DelegationRouteError("The bound-start plugin host is no longer available.") from None
+     elif all(callable(getattr(provider_type, method, None)) for method in BOUND_START_METHODS):
+-        return lambda name, *args, deadline=None: getattr(provider, name)(*args)
++        from agent.delegation_registry import get_provider
++        from hermes_constants import hermes_home_key
++
++        name, home = provider.name, hermes_home_key()
++
++        def check_registration():
++            if hermes_home_key() != home or get_provider(name, scope=home) is not provider:
++                raise DelegationRouteError("The bound-start provider registration changed.")
++
++        def invoke(method, *args, deadline=None, evidence=False):
++            scoped = evidence or method in BOUND_OUTCOME_METHODS
++            if scoped:
++                check_registration()
++            reply = getattr(provider, method)(*args)
++            if scoped:
++                # An in-flight callback may settle, but its retired registration cannot authorize a start.
++                check_registration()
++            return reply
++
++        invoke.supports_outcome = all(callable(getattr(provider_type, method, None))
++                                      for method in BOUND_OUTCOME_METHODS)
++        return invoke
+     raise DelegationRouteError("The delegation backend does not support the configured bound-start protocol.")
+
+
+-def _bound_task_route(backend, invoke, payload, lookup):
++def _bound_task_route(backend, invoke, payload, lookup, *, observe=False):
+     from uuid import uuid4
+
+     from hermes_cli.runtime_provider import load_config
+@@ -416,18 +441,55 @@ def _bound_task_route(backend, invoke, payload, lookup):
+         raise DelegationRouteError("Bound child requires a proven named declaration.")
+     binding = bind_direct_named_child(load_config(), selector, model)
+     attempt_id = uuid4().hex
++    observer = None
+
+-    def commit(attestation, deadline):
+-        if hermes_home_key(get_hermes_home()) != home:
+-            return False
+-        receipt = invoke("commit_bound_start", document, attempt_id, list(attestation), deadline=deadline)
++    def valid_receipt(receipt, *, newly_recorded):
+         return (type(receipt) is dict and receipt.keys() == {"attempt_id", "at", "newly_recorded"}
+                 and type(receipt["attempt_id"]) is str and receipt["attempt_id"] == attempt_id
+-                and type(receipt["at"]) is int and 0 <= receipt["at"] < 2**63 and receipt["newly_recorded"] is True)
++                and type(receipt["at"]) is int and 0 <= receipt["at"] < 2**63
++                and receipt["newly_recorded"] is newly_recorded)
+
+-    return TaskRoute({"provider": "custom", "model": model}, {}, reasoning_effort=effort, label=alias,
+-                     backend=backend, allow_continuation=False, bound_start=BoundChildStart(binding, commit))
++    if observe and getattr(invoke, "supports_outcome", False) is True:
++        origin = contextvars.copy_context()
++
++        def publish(outcome):
++            def send():
++                from agent.deadline import poll_until
++
++                if hermes_home_key(get_hermes_home()) != home:
++                    return
++                deadline = time.monotonic() + 2.0
++                if outcome == "never_started":
++                    # Ambiguous delivery may still be settling. Recovery cannot authorize launch.
++                    def recovered():
++                        if time.monotonic() >= deadline:
++                            return False
++                        receipt = invoke("read_bound_start_receipt", document, attempt_id,
++                                         list(binding.attestation), deadline=deadline, evidence=True)
++                        return valid_receipt(receipt, newly_recorded=False)
++
++                    if not poll_until(recovered, 2.0, 0.1):
++                        return
++                if time.monotonic() < deadline:
++                    invoke("record_bound_child_outcome_v1", attempt_id, outcome, deadline=deadline, evidence=True)
+
++            start_outcome_delivery(lambda: origin.run(send))
++
++        observer = BoundChildOutcome(publish)
++
++    def commit(attestation, deadline):
++        if time.monotonic() >= deadline or hermes_home_key(get_hermes_home()) != home:
++            return False
++        method = "commit_bound_start"
++        if observer is not None:
++            if not observer.commit_started():
++                return False
++            method = "commit_bound_start_observed_v1"
++        receipt = invoke(method, document, attempt_id, list(attestation), deadline=deadline)
++        return valid_receipt(receipt, newly_recorded=True)
++
++    return TaskRoute({"provider": "custom", "model": model}, {}, reasoning_effort=effort, label=alias,
++                     backend=backend, allow_continuation=False, bound_start=BoundChildStart(binding, commit, observer))
+
+ @contextlib.contextmanager
+ def _named_provider_lookup_scope():
+@@ -472,6 +534,7 @@ def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, An
+             from agent.subagents.resumable import CONTINUATION_DENIED
+             raise DelegationRouteError(CONTINUATION_DENIED)
+         invoke_bound = _bound_operations(provider) if bound else None
++        observe = bound and config["backends"][backend].get("observe_bound_child_outcomes") is True
+     except DelegationRouteError as exc:
+         return [], str(exc)
+     declared = _declared_parameters(provider, {} if bound else config)
+@@ -485,7 +548,7 @@ def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, An
+             try:
+                 if invoke_bound is not None:
+                     payload = _task_payload(provider, declared, i, task, {}, bound=True)
+-                    routes.append(_bound_task_route(backend, invoke_bound, payload, lookup))
++                    routes.append(_bound_task_route(backend, invoke_bound, payload, lookup, observe=observe))
+                     continue
+                 route = _route_one(provider, declared, i, task, config, lookup)
+                 _check_backend_effort(i, route, config)
+diff --git a/hermes_cli/plugin_host.py b/hermes_cli/plugin_host.py
+index 8cc3a42665e3d7280a5a57ee68ae0c7388451c5d..4cd184e038dd0a82fc1b547d5e2718b9fbfd832c 100644
+--- a/hermes_cli/plugin_host.py
++++ b/hermes_cli/plugin_host.py
+@@ -494,11 +494,12 @@ class PluginHost:
+                                          "kwargs": encode(kwargs, self._callable_refs())},
+                           generation=generation, returns=returns)
+
+-    def _pin_bound_start(self, slot: _ObjectSlot) -> Callable[..., Any]:
++    def _pin_bound_start(self, slot: _ObjectSlot, supports_outcome: bool = False) -> Callable[..., Any]:
+         """Bind the short-lived admission protocol to this exact host process and object."""
+-        from agent.delegation_provider import BOUND_START_METHODS
++        from agent.delegation_provider import BOUND_OUTCOME_METHODS, BOUND_START_METHODS
+
+         channel, generation, ref = self._channel, slot.generation, slot.ref
++        registration = slot.registration
+
+         def check_host() -> None:
+             if (channel is None or channel is not self._channel or channel.closed_reason is not None
+@@ -506,12 +507,22 @@ class PluginHost:
+                     or slot.generation != generation or slot.ref != ref):
+                 raise PluginHostUnavailable("Bound-start plugin host is no longer current.")
+
+-        def invoke(method: str, *args: Any, deadline: Optional[float] = None) -> Any:
++        def invoke(method: str, *args: Any, deadline: Optional[float] = None, evidence: bool = False) -> Any:
+             if deadline is None:
+                 deadline = time.monotonic() + _BOUND_START_RPC_TIMEOUT
+             check_host()
+-            if method not in BOUND_START_METHODS:
++            if method not in BOUND_START_METHODS and not (supports_outcome and method in BOUND_OUTCOME_METHODS):
+                 raise PluginHostUnsupported("Not a bound-start operation.")
++            if evidence and method not in ("read_bound_start_receipt", "record_bound_child_outcome_v1"):
++                raise PluginHostUnsupported("Not a bound-child evidence operation.")
++            scoped = evidence or method in BOUND_OUTCOME_METHODS
++
++            def check_registration() -> None:
++                check_host()
++                if scoped and (registration is None or self._loads.get(registration[0]) != registration[1]):
++                    raise PluginHostUnavailable("The bound-start plugin registration changed.")
++
++            check_registration()
+             lookup = args[1] if method == "propose_bound_start" and len(args) == 2 else None
+             refs = self._callable_refs()
+             callback_ids = []
+@@ -527,8 +538,12 @@ class PluginHost:
+             try:
+                 assert channel is not None  # established by check_host()
+                 params = {"ref": ref, "method": method, "args": encode(list(args), encode_lookup), "kwargs": {}}
+-                reply = channel.call_until("obj_invoke", params, deadline=deadline, before_write=check_host)
+-                check_host()
++                if scoped:
++                    params["bound_load"] = registration[1]
++                options = {"evidence": True} if evidence else {}
++                reply = channel.call_until("obj_invoke", params, deadline=deadline, before_write=check_registration,
++                                           **options)
++                check_registration()
+                 result = decode(reply, None)
+                 if time.monotonic() >= deadline:
+                     raise TimeoutError("Bound-start plugin host deadline expired.")
+@@ -538,6 +553,7 @@ class PluginHost:
+                     self._host_callables.pop(callback_id, None)
+
+         check_host()
++        invoke.supports_outcome = supports_outcome and registration is not None
+         return invoke
+
+     def _callable_refs(self) -> Callable[[Any], Optional[dict]]:
+@@ -753,12 +769,16 @@ class PluginHost:
+         live = set(ref.get("live") or ())
+         namespace: dict[str, Any] = {}
+         methods = ref.get("methods") or {}
++        from agent.delegation_provider import BOUND_OUTCOME_METHODS, BOUND_START_METHODS, DelegationProvider
+         for name, meta in methods.items():
++            if base is DelegationProvider and name in BOUND_OUTCOME_METHODS:
++                continue  # Observation never uses the auto-reloading proxy.
+             namespace[name] = _method_proxy(host, slot, name, meta, declared_return(base, name))
+-        from agent.delegation_provider import BOUND_START_METHODS, DelegationProvider
+         if base is DelegationProvider and all(name in methods and not methods[name].get("async")
+                                              for name in BOUND_START_METHODS):
+-            namespace["_pin_bound_start"] = lambda _proxy: host._pin_bound_start(slot)
++            supports_outcome = all(name in methods and not methods[name].get("async")
++                                   for name in BOUND_OUTCOME_METHODS)
++            namespace["_pin_bound_start"] = lambda _proxy: host._pin_bound_start(slot, supports_outcome)
+
+         def __getattribute__(self_: Any, name: str) -> Any:
+             if name in live:
+@@ -798,6 +818,7 @@ class _ObjectSlot:
+     def __init__(self, host: PluginHost, ref: dict[str, Any], reload: Optional[Callable[[], dict[str, Any]]]):
+         self._host, self._reload = host, reload
+         self.ref, self.generation = int(ref["__object__"]), int(ref.get("generation") or host._generation)
++        self.registration = self._registration(ref)
+         self._finalizer: Optional[weakref.finalize] = None
+         self._proxy: Optional[weakref.ref] = None
+
+@@ -805,12 +826,18 @@ class _ObjectSlot:
+         self._proxy = weakref.ref(proxy)
+         self._finalizer = weakref.finalize(proxy, self._host._release, self.generation, self.ref)
+
++    @staticmethod
++    def _registration(ref: dict[str, Any]) -> Optional[tuple[str, int]]:
++        plugin, load = ref.get("plugin_key"), ref.get("plugin_load")
++        return (plugin, load) if type(plugin) is str and type(load) is int else None
++
+     def live(self) -> tuple:
+         if (self.generation != self._host._generation or not self._host.alive) and self._reload is not None:
+             fresh = self._reload()
+             if self._finalizer is not None:
+                 self._finalizer.detach()
+             self.ref, self.generation = int(fresh["__object__"]), int(fresh["generation"])
++            self.registration = self._registration(fresh)
+             proxy = self._proxy() if self._proxy is not None else None
+             if proxy is not None:
+                 self.track(proxy)
+diff --git a/hermes_cli/plugin_host_child.py b/hermes_cli/plugin_host_child.py
+index 2565551878f1b4b8869f091f96f699871a2977d9..64cf885ccd17eb6eaa4d53e4d033ddc75faedc92 100644
+--- a/hermes_cli/plugin_host_child.py
++++ b/hermes_cli/plugin_host_child.py
+@@ -251,7 +251,7 @@ class HostRuntime:
+                 # ``update_model()`` must not read as the base-class default forever in Hermes.
+                 live.append(name)
+         return {"__object__": self._remember(plugin_key, obj), "methods": methods, "live": live,
+-                "type": type(obj).__name__}
++                "type": type(obj).__name__, "plugin_key": plugin_key, "plugin_load": self.loads.get(plugin_key)}
+
+     def resolve_from_parent(self, ref: dict) -> Any:
+         if "__handle__" in ref:
+@@ -538,18 +538,35 @@ class HostRuntime:
+         return self._encode_result(self.owners.get(ref, ""), self._run(fn(*args, **kwargs)))
+
+     def op_obj_invoke(self, params: dict[str, Any]) -> Any:
++        from agent.delegation_provider import BOUND_OUTCOME_METHODS
++
+         ref = int(params["ref"])
+-        obj = self.refs.get(ref)
++        method = str(params["method"])
++        scoped = method in BOUND_OUTCOME_METHODS or "bound_load" in params
++        with self._lock:
++            obj = self.refs.get(ref)
++            owner = self.owners.get(ref, "")
++            if scoped:
++                load = params.get("bound_load")
++                if type(load) is not int or self.loads.get(owner) != load:
++                    raise LookupError("The bound-start plugin registration changed.")
+         if obj is None:
+             raise LookupError(f"plugin host object {ref} was released")
+-        method = str(params["method"])
+         if method.startswith("_"):
+             raise AttributeError(method)
+         args, kwargs = self._decode_args(params)
+         base = _provider_base(obj)
+         if base is not None:  # the ABC's annotations say what Hermes passed (``home_path: Path``)
+             args, kwargs = restore_arguments(declared_member(base, method), args, kwargs)
+-        return self._encode_result(self.owners.get(ref, ""), self._run(getattr(obj, method)(*args, **kwargs)))
++        callback = getattr(obj, method)
++        if scoped:
++            with self._lock:
++                if self.loads.get(owner) != load or self.refs.get(ref) is not obj:
++                    raise LookupError("The bound-start plugin registration changed.")
++                # This is the dispatch boundary: unload wins before this check, not after it.
++                # A dispatched callback may settle during reload; never hold the lock across
++                # plugin code. The sender rejects a reply if the bound registration changed.
++        return self._encode_result(owner, self._run(callback(*args, **kwargs)))
+
+     def op_obj_getattr(self, params: dict[str, Any]) -> Any:
+         obj = self.refs.get(int(params["ref"]))
+@@ -586,6 +603,8 @@ class HostRuntime:
+
+     def op_unload(self, params: dict[str, Any]) -> dict[str, Any]:
+         plugin_key = str(params["plugin_key"])
++        with self._lock:
++            self.loads.pop(plugin_key, None)
+         errors = []
+         for callback in reversed(self.unload_callbacks.pop(plugin_key, [])):
+             try:
+@@ -596,7 +615,6 @@ class HostRuntime:
+             for ref in [r for r, owner in self.owners.items() if owner == plugin_key]:
+                 self.refs.pop(ref, None)
+                 self.owners.pop(ref, None)
+-        self.loads.pop(plugin_key, None)
+         module_name = self.modules.pop(plugin_key, "")
+         if module_name:
+             _evict_module_tree(module_name)
+diff --git a/hermes_cli/plugin_host_wire.py b/hermes_cli/plugin_host_wire.py
+index 32e5bc77a0c3702a450a517d9408619ba29d609f..4ec6301b2fa6a8a9d436790f7eeeefc446166c7c 100644
+--- a/hermes_cli/plugin_host_wire.py
++++ b/hermes_cli/plugin_host_wire.py
+@@ -333,6 +333,7 @@ def signature_from(spec: Optional[list]):
+
+ _SERVING: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar("plugin_host_serving", default=None)
+ _DEADLINE_CALL_SLOTS = threading.BoundedSemaphore(8)
++_EVIDENCE_CALL_SLOTS = threading.BoundedSemaphore(2)
+
+
+ def _remaining(deadline: float) -> float:
+@@ -497,14 +498,14 @@ class Channel:
+         return self.result_of(self.request(method, params, timeout=timeout))
+
+     def call_until(self, method: str, params: dict[str, Any], *, deadline: float,
+-                   before_write: Optional[Callable[[], None]] = None) -> Any:
++                   before_write: Optional[Callable[[], None]] = None, evidence: bool = False) -> Any:
+         """One attempt under an absolute monotonic deadline, including send and cleanup.
+
+         Pipe writes cannot be interrupted portably. Once a write has begun, a timeout
+         is ambiguous; this method never retries it or consumes its late response.
+         """
+         _remaining(deadline)
+-        slots = _DEADLINE_CALL_SLOTS
++        slots = _EVIDENCE_CALL_SLOTS if evidence else _DEADLINE_CALL_SLOTS
+         if not slots.acquire(blocking=False):
+             raise PluginHostUnavailable("Plugin host deadline-call capacity is exhausted.")
+         outcome: Future = Future()
+diff --git a/tests/hermes_cli/test_bound_child_outcome_observation.py b/tests/hermes_cli/test_bound_child_outcome_observation.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8678aa08b1683412eee9a89e0cddaacac631ad35
+--- /dev/null
++++ b/tests/hermes_cli/test_bound_child_outcome_observation.py
+@@ -0,0 +1,350 @@
++"""Worker evidence is independent of the coordinator's result and retry timing."""
++import os
++from pathlib import Path
++import tempfile
++import threading
++import time
++from types import SimpleNamespace
++import unittest
++from concurrent.futures import ThreadPoolExecutor
++from itertools import count
++from unittest.mock import patch
++
++from agent.subagents.bound_outcome import BoundChildOutcome
++
++
++def _terminal_evidence():
++    entered, release = threading.Event(), threading.Event()
++    observed = []
++    outcome = BoundChildOutcome(observed.append)
++    outcome.commit_started()
++
++    def conversation():
++        entered.set()
++        assert release.wait(3)
++        return {"interrupted": True}
++
++    thread = threading.Thread(target=outcome.run, args=(conversation,))
++    thread.start()
++    try:
++        assert entered.wait(3)
++        outcome.close()  # parent timed out, but the child has not settled
++        assert observed == []
++    finally:
++        release.set()
++        thread.join(3)
++    assert not thread.is_alive()
++    outcome.close()
++    assert observed == ["interrupted"]
++
++
++def _retry_unwind(test):
++    observed = []
++    outcome = BoundChildOutcome(observed.append)
++    outcome.commit_started()
++    first_result = {"completed": True, "final_response": "Not the expected schema"}
++    assert outcome.run(lambda: first_result) is first_result
++    assert observed == []
++
++    def failing_retry():
++        raise RuntimeError("synthetic error")
++
++    with test.assertRaisesRegex(RuntimeError, "synthetic error"):
++        outcome.run(failing_retry)
++    outcome.close()
++    assert observed == ["failed"]
++
++
++def _never_started():
++    observed = []
++    unused = BoundChildOutcome(observed.append)
++    unused.close()
++    assert observed == []
++    admitted = BoundChildOutcome(observed.append)
++    admitted.commit_started()
++    admitted.close()
++    assert observed == ["never_started"]
++
++
++class BoundChildOutcomeTests(unittest.TestCase):
++    def test_retired_in_process_provider_reply_is_not_an_admission_grant(self):
++        from agent.delegation_provider import DelegationProvider, DelegationRouteError
++        from agent.delegation_registry import register_provider, restore_registration
++        from agent.subagents.routes import _bound_operations, _bound_task_route
++        from hermes_constants import hermes_home_key
++
++        entered, release = threading.Event(), threading.Event()
++        selector = "custom:outcome-reload-fixture"
++        binding = SimpleNamespace(attestation=("fixture-attestation",))
++
++        class Provider(DelegationProvider):
++            name = "outcome-reload-fixture"
++
++            def route_task(self, task, config):
++                raise AssertionError("Unexpected legacy fallback")
++
++            def propose_bound_start(self, task, lookup):
++                return {"revision": 1, "role": "scout", "alias": "fixture", "selector": selector,
++                        "model": "fixture-model", "reasoning_effort": None}
++
++            def commit_bound_start(self, *_args):
++                raise AssertionError("Unexpected unobserved fallback")
++
++            def read_bound_start_receipt(self, *_args):
++                raise AssertionError("No receipt recovery during admission")
++
++            def commit_bound_start_observed_v1(self, proposal, attempt_id, attestation):
++                entered.set()
++                if not release.wait(5):
++                    raise AssertionError("Fixture did not release the commit")
++                return {"attempt_id": attempt_id, "at": 1, "newly_recorded": True}
++
++            def record_bound_child_outcome_v1(self, *_args):
++                raise AssertionError("Unexpected outcome dispatch during admission")
++
++        old, replacement = Provider(), Provider()
++        scope = hermes_home_key()
++        register_provider(old, scope=scope)
++        self.addCleanup(restore_registration, old.name, old, None, scope=scope)
++        self.addCleanup(restore_registration, replacement.name, replacement, None, scope=scope)
++        with patch("hermes_cli.runtime_provider.load_config", return_value={}), patch(
++                "hermes_cli.runtime_provider_custom.bind_direct_named_child", return_value=binding):
++            route = _bound_task_route(old.name, _bound_operations(old), {},
++                                      lambda _: {"status": "named", "selector": selector}, observe=True)
++
++        start = route.bound_start
++        with ThreadPoolExecutor(max_workers=1) as executor:
++            result = executor.submit(start.commit, start.binding.attestation, time.monotonic() + 7)
++            try:
++                self.assertTrue(entered.wait(5))
++                register_provider(replacement, scope=scope)
++            finally:
++                release.set()
++            with self.assertRaisesRegex(DelegationRouteError, "registration changed"):
++                result.result(timeout=5)
++
++    def test_late_settlement(self):
++        _terminal_evidence()
++
++    def test_retry(self):
++        _retry_unwind(self)
++
++    def test_unused_gate(self):
++        _never_started()
++
++    def test_close_before_dispatch_prevents_late_commit_mark(self):
++        observed = []
++        outcome = BoundChildOutcome(observed.append)
++        outcome.close()
++        self.assertIs(outcome.commit_started(), False)
++        self.assertEqual([], observed)
++
++    def test_runtime_veto_is_not_a_completed_turn(self):
++        from agent.turn_context import PRE_LLM_BLOCK_EXIT_REASON
++
++        observed = []
++        outcome = BoundChildOutcome(observed.append)
++        outcome.commit_started()
++        outcome.run(lambda: {"completed": True, "turn_exit_reason": PRE_LLM_BLOCK_EXIT_REASON})
++        outcome.close()
++        self.assertEqual(["failed"], observed)
++
++    def test_iteration_cap_with_fallback_text_is_not_completed(self):
++        observed = []
++        outcome = BoundChildOutcome(observed.append)
++        outcome.commit_started()
++        outcome.run(lambda: {"completed": True, "final_response": "Iteration limit reached.",
++                             "turn_exit_reason": "max_iterations_reached(3/3)"})
++        outcome.close()
++        self.assertEqual(["failed"], observed)
++
++    def test_evidence_stuck_on_a_pipe_leaves_admission_capacity_on_another_channel(self):
++        from hermes_cli import plugin_host_wire as wire
++        from tests.hermes_cli.test_plugin_host_deadline import _Reader, _Writer
++
++        def channel(**options):
++            reader = _Reader()
++            writer = _Writer(reader, **options)
++            rpc = wire.Channel(reader, writer, lambda *_: None, name="outcome-test").start()
++            self.addCleanup(rpc.close)
++            return rpc, writer
++
++        slots = threading.BoundedSemaphore(1)
++        with (patch.object(wire, "_EVIDENCE_CALL_SLOTS", slots),
++              patch.object(wire, "_DEADLINE_CALL_SLOTS", threading.BoundedSemaphore(1))):
++            stuck, writer = channel(block="write")
++            healthy, _ = channel()
++            try:
++                with self.assertRaises(TimeoutError):
++                    stuck.call_until("obj_invoke", {}, deadline=time.monotonic() + 0.3, evidence=True)
++                self.assertTrue(writer.entered.is_set())
++                with self.assertRaisesRegex(wire.PluginHostUnavailable, "capacity"):
++                    healthy.call_until("obj_invoke", {}, deadline=time.monotonic() + 1, evidence=True)
++                self.assertEqual("received", healthy.call_until("obj_invoke", {}, deadline=time.monotonic() + 1))
++            finally:
++                writer.release.set()
++            self.assertTrue(slots.acquire(timeout=1))
++            slots.release()
++
++    def test_pinned_registration_rejects_same_process_reload(self):
++        from agent.delegation_provider import BOUND_OUTCOME_METHODS, BOUND_START_METHODS, DelegationProvider
++        from hermes_cli.plugin_host import PluginHost
++        from hermes_cli import plugin_host_wire as wire
++        from tests.hermes_cli.test_plugin_host_deadline import _Reader, _Writer
++
++        reader = _Reader()
++        writer = _Writer(reader)
++        channel = wire.Channel(reader, writer, lambda *_: None, name="outcome-reload-test").start()
++        self.addCleanup(channel.close)
++        host = object.__new__(PluginHost)
++        host._channel, host._generation, host._stopping = channel, 1, False
++        host._loads = {"orchestra": 5}
++        host._releases = []
++        host._host_callables, host._host_callable_ids = {}, count(1)
++        proxy = host._object_proxy({"__object__": 3, "plugin_key": "orchestra", "plugin_load": 5,
++                                    "methods": dict.fromkeys((*BOUND_START_METHODS, *BOUND_OUTCOME_METHODS), {})},
++                                   DelegationProvider)
++        invoke = proxy._pin_bound_start()
++        self.assertTrue(invoke.supports_outcome)
++        self.assertEqual("received", invoke("record_bound_child_outcome_v1", "fixture", "completed", evidence=True))
++        self.assertEqual(5, writer.frames[0]["params"]["bound_load"])
++        host._loads["orchestra"] = 6
++        with self.assertRaisesRegex(wire.PluginHostUnavailable, "registration changed"):
++            invoke("record_bound_child_outcome_v1", "fixture", "completed", evidence=True)
++        self.assertEqual(1, len(writer.frames))
++
++    def test_receiver_rejects_queued_old_or_unscoped_evidence_before_dispatch(self):
++        from hermes_cli.plugin_host_child import HostRuntime
++
++        called = []
++
++        class Provider:
++            def record_bound_child_outcome_v1(self):
++                called.append(True)
++
++        runtime = object.__new__(HostRuntime)
++        runtime._lock = threading.Lock()
++        runtime.refs, runtime.owners = {1: Provider()}, {1: "orchestra"}
++        runtime.loads = {"orchestra": 6}
++        params = {"ref": 1, "method": "record_bound_child_outcome_v1", "args": [], "kwargs": {}}
++        for scope in ({}, {"bound_load": 5}):
++            with self.assertRaisesRegex(LookupError, "registration changed"):
++                runtime.op_obj_invoke({**params, **scope})
++        self.assertEqual([], called)
++
++    def test_receiver_rechecks_after_argument_decoding_spans_unload(self):
++        from hermes_cli.plugin_host_child import HostRuntime
++
++        called = []
++
++        class Provider:
++            def record_bound_child_outcome_v1(self):
++                called.append(True)
++
++        runtime = object.__new__(HostRuntime)
++        runtime._lock = threading.Lock()
++        runtime.refs, runtime.owners = {1: Provider()}, {1: "orchestra"}
++        runtime.loads, runtime.unload_callbacks, runtime.modules = {"orchestra": 5}, {}, {}
++
++        def decode(_params):
++            runtime.op_unload({"plugin_key": "orchestra"})
++            runtime.loads["orchestra"] = 6
++            return [], {}
++
++        params = {"ref": 1, "method": "record_bound_child_outcome_v1", "bound_load": 5}
++        with patch.object(runtime, "_decode_args", decode):
++            with self.assertRaisesRegex(LookupError, "registration changed"):
++                runtime.op_obj_invoke(params)
++        self.assertEqual([], called)
++
++    def test_manager_reload_does_not_get_stranded_by_inflight_evidence(self):
++        from agent.deadline import poll_until
++        from agent.delegation_registry import get_active_provider
++        from hermes_cli import plugins
++        from hermes_cli.plugin_host_wire import PluginHostUnavailable
++
++        with tempfile.TemporaryDirectory(prefix="outcome-reload-") as root:
++            home = Path(root) / "home"
++            plugin = home / "plugins" / "outcome-fixture"
++            bundled = Path(root) / "bundled"
++            bundled.mkdir()
++            plugin.mkdir(parents=True)
++            (plugin / "plugin.yaml").write_text('name: outcome-fixture\nversion: "1.0"\n', encoding="utf-8")
++            (home / "config.yaml").write_text(
++                "plugins:\n  enabled: [outcome-fixture]\n  isolation: host\n", encoding="utf-8")
++            state = Path(root) / "signals"
++            state.mkdir()
++            (plugin / "__init__.py").write_text(f'''
++from pathlib import Path
++from agent.deadline import poll_until
++from agent.delegation_provider import DelegationProvider
++
++SIGNALS = Path({str(state)!r})
++
++class Provider(DelegationProvider):
++    name = "outcome-fixture"
++
++    def route_task(self, task, config):
++        return {{}}
++
++    def propose_bound_start(self, task, lookup):
++        return None
++
++    def commit_bound_start(self, candidate):
++        return None
++
++    def read_bound_start_receipt(self, attempt_id):
++        return None
++
++    def commit_bound_start_observed_v1(self, candidate):
++        return None
++
++    def record_bound_child_outcome_v1(self, attempt_id, outcome):
++        if attempt_id == "first":
++            (SIGNALS / "entered").touch()
++            assert poll_until((SIGNALS / "release").is_file, 10, 0.01)
++        (SIGNALS / attempt_id).write_text(outcome, encoding="ascii")
++        return True
++
++def register(ctx):
++    ctx.register_delegation_provider(Provider())
++    ctx.on_unload(lambda: (SIGNALS / "unloaded").touch())
++''', encoding="utf-8")
++            with (patch.dict(os.environ, {"HERMES_HOME": str(home)}),
++                  patch.object(plugins, "get_bundled_plugins_dir", return_value=bundled)):
++                manager = plugins.PluginManager()
++                config = {"backend": "outcome-fixture"}
++                try:
++                    manager.discover_and_load()
++                    host = manager._running_plugin_host()
++                    self.assertIsNotNone(host)
++                    pid = host.pid
++                    self.assertNotEqual(os.getpid(), pid)
++                    original = get_active_provider(config)._pin_bound_start()
++                    self.assertTrue(original.supports_outcome)
++                    with ThreadPoolExecutor(max_workers=1) as executor:
++                        inflight = executor.submit(original, "record_bound_child_outcome_v1", "first", "completed",
++                                                   deadline=time.monotonic() + 12, evidence=True)
++                        try:
++                            self.assertTrue(poll_until((state / "entered").is_file, 5, 0.01))
++                            manager.discover_and_load(force=True)
++                            loaded = manager._plugins["outcome-fixture"]
++                            self.assertIsNone(loaded.error, loaded.error)
++                            self.assertEqual(pid, manager._running_plugin_host().pid)
++                            self.assertTrue((state / "unloaded").is_file())
++                            current = get_active_provider(config)._pin_bound_start()
++                            self.assertTrue(current("record_bound_child_outcome_v1", "fresh", "failed", evidence=True))
++                            with self.assertRaisesRegex(PluginHostUnavailable, "registration changed"):
++                                original("record_bound_child_outcome_v1", "stale", "completed", evidence=True)
++                        finally:
++                            (state / "release").touch()
++                        with self.assertRaisesRegex(PluginHostUnavailable, "registration changed"):
++                            inflight.result(timeout=5)
++                    self.assertEqual("completed", (state / "first").read_text(encoding="ascii"))
++                    self.assertEqual("failed", (state / "fresh").read_text(encoding="ascii"))
++                    self.assertFalse((state / "stale").exists())
++                finally:
++                    manager.unload()
++                    host = manager._running_plugin_host()
++                    if host is not None:
++                        host.shutdown()

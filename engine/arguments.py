@@ -11,13 +11,24 @@ def _legacy_tasks(value):
     if len(value) > _MAX_LEGACY_TASK_BYTES:
         raise ValueError("Use the tasks array; the encoded batch is too large.")
     try:
-        return json.loads(value)
+        encoded_size = len(value.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ValueError("Use the tasks array; the encoded batch must be valid Unicode.") from None
+    if encoded_size > _MAX_LEGACY_TASK_BYTES:
+        raise ValueError("Use the tasks array; the encoded batch is too large.")
+    try:
+        parsed = json.loads(value)
     except (ValueError, RecursionError):
         raise ValueError("Use the tasks array, not malformed JSON text.") from None
+    if not isinstance(parsed, list):
+        raise ValueError("Use the tasks array, not a JSON scalar or object.")
+    return parsed
 
 
 def attachment_directive(args):
     """Return a Hermes modifier or refusal. Core still validates the native attachments."""
+    if not isinstance(args, dict):
+        return {"action": "block", "message": "Provide a delegate_task arguments object."}
     try:
         tasks = _legacy_tasks(args.get("tasks"))
     except ValueError as exc:

@@ -1,0 +1,286 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1050" height="938" viewBox="0 0 1050 938" role="img" aria-labelledby="diagram-title diagram-desc">
+  <title id="diagram-title">Orchestra session-control architecture overview</title>
+  <desc id="diagram-desc">Public overview: Hermes owns the parent chat and trusted session ID. Three independent per-chat switches control structured workflow, worker routing, and Judge gates. Workflow runs from intake through optional Judge review and exact-version owner approval to an approved scaffold or native goal. Routing applies exact policy bounds, a compatible bound host for tool authority, and 15-minute owning-chat supervision for active workers. Model providers receive only authorized dispatch or review.</desc>
+
+  <defs>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#14253a" stroke-width="0.7"/>
+    </pattern>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 Z" fill="#31d3e6"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 Z" fill="#42d69e"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 Z" fill="#f6b547"/>
+    </marker>
+    <marker id="arrow-violet" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 Z" fill="#bda7ff"/>
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.8" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 Z" fill="#8ba3bf"/>
+    </marker>
+  </defs>
+
+  <g id="background">
+    <rect width="1050" height="938" fill="#06101d"/>
+    <rect width="1050" height="938" fill="url(#grid)"/>
+  </g>
+
+  <g id="all-text" font-family="Arial, Helvetica, sans-serif">
+    <!-- Header -->
+    <g id="header">
+      <text x="38" y="49" font-size="10.2" font-weight="700" letter-spacing="1.6" fill="#6fe1ee">HERMES · ORCHESTRA</text>
+      <text x="38" y="82" font-size="27" font-weight="700" fill="#f4f9ff">Session controls at a glance</text>
+      <text x="38" y="106" font-size="12.2" fill="#b6c8dc">Hermes owns the parent chat and trusted session ID. Three independent per-chat switches govern structured planning, review, and worker delegation.</text>
+
+      <rect x="764" y="28" width="250" height="28" rx="14" fill="#0c2838" stroke="#2b5b6d" stroke-width="1.2"/>
+      <text x="889" y="46" text-anchor="middle" font-size="9.4" font-weight="700" letter-spacing="1.2" fill="#8fe8f2">PUBLIC ARCHITECTURE OVERVIEW</text>
+    </g>
+
+    <!-- Row 1: owning chat and desktop surfaces -->
+    <g id="host-panel">
+      <rect x="36" y="130" width="586" height="196" rx="14" fill="#0b1727" stroke="#2a415b" stroke-width="1.4"/>
+      <text x="52" y="150" font-size="9.6" font-weight="700" letter-spacing="1.2" fill="#6fe1ee">HERMES HOST · OWNING CHAT</text>
+      <text x="52" y="176" font-size="18" font-weight="700" fill="#f4f9ff">Parent chat</text>
+      <rect x="476" y="158" width="130" height="24" rx="12" fill="#0c2a38" stroke="#2f6678" stroke-width="1.1"/>
+      <text x="541" y="174" text-anchor="middle" font-size="9.4" font-weight="700" letter-spacing="0.3" fill="#8fe8f2">trusted session ID</text>
+      <text x="52" y="197" font-size="11.2" fill="#b6c8dc">Owns the conversation; each chat carries its own three independent switches.</text>
+
+      <!-- Workflow switch: OFF by default -->
+      <g id="switch-workflow">
+        <rect x="52" y="212" width="178" height="100" rx="10" fill="#0a1626"/>
+        <rect x="52" y="212" width="178" height="100" rx="10" fill="#f6b547" fill-opacity="0.08" stroke="#f6b547" stroke-opacity="0.7" stroke-width="1.3"/>
+        <text x="66" y="234" font-size="12.4" font-weight="700" fill="#f4f9ff">Workflow</text>
+        <rect x="174" y="220" width="44" height="20" rx="10" fill="#293447" stroke="#8ea2b9" stroke-width="1"/>
+        <circle cx="185" cy="230" r="2.5" fill="#adbbcc"/>
+        <text x="195" y="233.2" font-size="9.2" font-weight="700" fill="#edf4fc">OFF</text>
+        <text x="66" y="256" font-size="10.4" fill="#d3e0ef">Structured plan + gates</text>
+        <text x="66" y="272" font-size="10.4" font-weight="700" fill="#f6c869">OFF by default</text>
+        <text x="66" y="288" font-size="10.2" fill="#9fb4cd">Per-chat opt-in</text>
+      </g>
+
+      <!-- Worker routing switch: ON by default -->
+      <g id="switch-routing">
+        <rect x="240" y="212" width="178" height="100" rx="10" fill="#0a1626"/>
+        <rect x="240" y="212" width="178" height="100" rx="10" fill="#31d3e6" fill-opacity="0.07" stroke="#31d3e6" stroke-opacity="0.65" stroke-width="1.3"/>
+        <text x="254" y="234" font-size="12.4" font-weight="700" fill="#f4f9ff">Worker routing</text>
+        <rect x="362" y="220" width="44" height="20" rx="10" fill="#0f392f" stroke="#3dd69f" stroke-width="1"/>
+        <circle cx="373" cy="230" r="2.5" fill="#57e5b2"/>
+        <text x="383" y="233.2" font-size="9.2" font-weight="700" fill="#a5f3d5">ON</text>
+        <text x="254" y="256" font-size="10.4" fill="#d3e0ef">Parent picks from alias table</text>
+        <text x="254" y="272" font-size="10.4" font-weight="700" fill="#7be8bd">ON by default</text>
+        <text x="254" y="288" font-size="10.2" fill="#9fb4cd">Orchestra backend selected</text>
+      </g>
+
+      <!-- Judge gates switch: ON by default, workflow only -->
+      <g id="switch-judge">
+        <rect x="428" y="212" width="178" height="100" rx="10" fill="#0a1626"/>
+        <rect x="428" y="212" width="178" height="100" rx="10" fill="#bda7ff" fill-opacity="0.08" stroke="#bda7ff" stroke-opacity="0.65" stroke-width="1.3"/>
+        <text x="442" y="234" font-size="12.4" font-weight="700" fill="#f4f9ff">Judge gates</text>
+        <rect x="550" y="220" width="44" height="20" rx="10" fill="#0f392f" stroke="#3dd69f" stroke-width="1"/>
+        <circle cx="561" cy="230" r="2.5" fill="#57e5b2"/>
+        <text x="571" y="233.2" font-size="9.2" font-weight="700" fill="#a5f3d5">ON</text>
+        <text x="442" y="256" font-size="10.4" fill="#d3e0ef">Review gate for workflow</text>
+        <text x="442" y="272" font-size="10.4" font-weight="700" fill="#7be8bd">ON by default</text>
+        <text x="442" y="288" font-size="10.2" fill="#9fb4cd">Workflow only</text>
+      </g>
+    </g>
+
+    <g id="desktop-panel">
+      <rect x="640" y="130" width="374" height="196" rx="14" fill="#0b1727" stroke="#2a415b" stroke-width="1.4"/>
+      <text x="656" y="150" font-size="9.6" font-weight="700" letter-spacing="1.2" fill="#6fe1ee">DESKTOP CONTROL PLANE</text>
+      <text x="656" y="176" font-size="18" font-weight="700" fill="#f4f9ff">Settings &amp; audit</text>
+      <text x="656" y="197" font-size="11.2" fill="#b6c8dc">Profile-local policy + audit metadata.</text>
+
+      <rect x="656" y="208" width="342" height="27" rx="6" fill="#0f1d30" stroke="#223650" stroke-width="1"/>
+      <circle cx="669" cy="221.5" r="3" fill="#31d3e6"/>
+      <text x="679" y="225" font-size="10.8" font-weight="700" fill="#f4f9ff">Settings</text>
+      <text x="985" y="225" text-anchor="end" font-size="10.1" fill="#a9bcd2">policy editor</text>
+
+      <rect x="656" y="239" width="342" height="27" rx="6" fill="#0f1d30" stroke="#223650" stroke-width="1"/>
+      <circle cx="669" cy="252.5" r="3" fill="#f6b547"/>
+      <text x="679" y="256" font-size="10.8" font-weight="700" fill="#f4f9ff">Overview</text>
+      <text x="985" y="256" text-anchor="end" font-size="10.1" fill="#a9bcd2">queue + run state</text>
+
+      <rect x="656" y="270" width="342" height="27" rx="6" fill="#0f1d30" stroke="#223650" stroke-width="1"/>
+      <circle cx="669" cy="283.5" r="3" fill="#bda7ff"/>
+      <text x="679" y="287" font-size="10.8" font-weight="700" fill="#f4f9ff">Timeline</text>
+      <text x="985" y="287" text-anchor="end" font-size="10.1" fill="#a9bcd2">route + workflow audit</text>
+
+      <text x="656" y="316" font-size="10.1" fill="#ffd58a">Chat approval stays in chat; desktop views never replace it.</text>
+    </g>
+
+    <!-- Row 2: workflow lane -->
+    <g id="workflow-lane">
+      <rect x="36" y="346" width="978" height="198" rx="14" fill="#0b1727" stroke="#2a415b" stroke-width="1.4"/>
+      <text x="52" y="367" font-size="9.6" font-weight="700" letter-spacing="1.2" fill="#6fe1ee">STRUCTURED WORKFLOW · WHEN ENABLED</text>
+      <text x="52" y="392" font-size="17" font-weight="700" fill="#f4f9ff">From intake to approved output</text>
+
+      <rect x="746" y="358" width="252" height="26" rx="13" fill="#19152d" stroke="#7f6abd" stroke-width="1.1"/>
+      <text x="872" y="375" text-anchor="middle" font-size="9.2" font-weight="700" letter-spacing="0.9" fill="#d9cbff">JUDGE GATES APPLY ONLY HERE</text>
+
+      <!-- Connectors sit above the lane surface and below the node boxes. -->
+      <g id="workflow-connectors" fill="none" stroke-width="1.8">
+        <line x1="255" y1="453" x2="295" y2="453" stroke="#f6b547" stroke-dasharray="5 4" marker-end="url(#arrow-amber)"/>
+        <line x1="506" y1="453" x2="546" y2="453" stroke="#42d69e" marker-end="url(#arrow-green)"/>
+        <line x1="757" y1="453" x2="797" y2="453" stroke="#bda7ff" marker-end="url(#arrow-violet)"/>
+      </g>
+
+      <!-- Intake -->
+      <g id="workflow-intake">
+        <rect x="52" y="406" width="193" height="94" rx="10" fill="#0a1626"/>
+        <rect x="52" y="406" width="193" height="94" rx="10" fill="#31d3e6" fill-opacity="0.07" stroke="#31d3e6" stroke-opacity="0.65" stroke-width="1.3"/>
+        <text x="66" y="425" font-size="9.1" font-weight="700" letter-spacing="1" fill="#67e0ed">01 · INTAKE</text>
+        <text x="66" y="448" font-size="13.6" font-weight="700" fill="#f4f9ff">Intake &amp; task list</text>
+        <text x="66" y="468" font-size="10.4" fill="#c9d8e9">Requirements + open</text>
+        <text x="66" y="483" font-size="10.4" fill="#c9d8e9">design questions</text>
+      </g>
+
+      <!-- Optional Judge review -->
+      <g id="workflow-judge">
+        <rect x="303" y="406" width="193" height="94" rx="10" fill="#0a1626"/>
+        <rect x="303" y="406" width="193" height="94" rx="10" fill="#f6b547" fill-opacity="0.08" stroke="#f6b547" stroke-opacity="0.8" stroke-width="1.4" stroke-dasharray="5 4"/>
+        <text x="317" y="425" font-size="9.1" font-weight="700" letter-spacing="1" fill="#f8c56b">02 · REVIEW IF GATES ON</text>
+        <text x="317" y="448" font-size="13.6" font-weight="700" fill="#f4f9ff">Judge review</text>
+        <text x="317" y="468" font-size="10.4" fill="#e0d4ba">Owner consent required</text>
+        <text x="317" y="483" font-size="10.4" fill="#e0d4ba">when the gate applies</text>
+      </g>
+
+      <!-- Owner approval of exact version -->
+      <g id="workflow-approval">
+        <rect x="554" y="406" width="193" height="94" rx="10" fill="#0a1626"/>
+        <rect x="554" y="406" width="193" height="94" rx="10" fill="#42d69e" fill-opacity="0.08" stroke="#42d69e" stroke-opacity="0.7" stroke-width="1.3"/>
+        <text x="568" y="425" font-size="9.1" font-weight="700" letter-spacing="1" fill="#6fe8b9">03 · APPROVAL</text>
+        <text x="568" y="448" font-size="13.6" font-weight="700" fill="#f4f9ff">Owner approval</text>
+        <text x="568" y="468" font-size="10.4" fill="#c9d8e9">Binds the exact</text>
+        <text x="568" y="483" font-size="10.4" fill="#c9d8e9">plan version</text>
+      </g>
+
+      <!-- Approved output -->
+      <g id="workflow-output">
+        <rect x="805" y="406" width="193" height="94" rx="10" fill="#0a1626"/>
+        <rect x="805" y="406" width="193" height="94" rx="10" fill="#bda7ff" fill-opacity="0.08" stroke="#bda7ff" stroke-opacity="0.7" stroke-width="1.3"/>
+        <text x="819" y="425" font-size="9.1" font-weight="700" letter-spacing="1" fill="#cbb9ff">04 · OUTPUT</text>
+        <text x="819" y="448" font-size="13.6" font-weight="700" fill="#f4f9ff">Approved scaffold</text>
+        <text x="819" y="468" font-size="10.4" fill="#c9d8e9">or native goal</text>
+        <text x="819" y="483" font-size="10.4" fill="#c9d8e9">as applicable</text>
+      </g>
+
+      <circle cx="58" cy="521" r="3" fill="#f6b547"/>
+      <text x="69" y="525" font-size="10.2" fill="#b9c9dc">Gates ON: review with consent · OFF: skip to approval.</text>
+      <circle cx="636" cy="521" r="3" fill="#ff8da1"/>
+      <text x="998" y="525" text-anchor="end" font-size="10.2" fill="#ffc0cc">Existing pending plan/scaffold holds still block — workflow off is not a bypass.</text>
+    </g>
+
+    <!-- Row 3: routing lane -->
+    <g id="routing-lane">
+      <rect x="36" y="562" width="978" height="302" rx="14" fill="#0b1727" stroke="#2a415b" stroke-width="1.4"/>
+      <text x="52" y="582" font-size="9.6" font-weight="700" letter-spacing="1.2" fill="#6fe1ee">PER-CHAT EXECUTION</text>
+      <text x="52" y="607" font-size="17" font-weight="700" fill="#f4f9ff">Worker routing</text>
+      <text x="178" y="607" font-size="11.2" fill="#b6c8dc">Exact alias, policy, and host checks — no implicit fallback.</text>
+      <text x="998" y="582" text-anchor="end" font-size="10" fill="#9fb4cd">ON by default when Orchestra backend is selected</text>
+
+      <!-- Connectors sit above the lane surface and below the step cards. -->
+      <g id="routing-connectors" fill="none" stroke-width="1.8">
+        <line x1="204" y1="763" x2="218" y2="763" stroke="#31d3e6" marker-end="url(#arrow-cyan)"/>
+        <line x1="374" y1="763" x2="388" y2="763" stroke="#f6b547" marker-end="url(#arrow-amber)"/>
+        <line x1="544" y1="763" x2="558" y2="763" stroke="#42d69e" marker-end="url(#arrow-green)"/>
+        <line x1="722" y1="763" x2="757" y2="763" stroke="#42d69e" marker-end="url(#arrow-green)"/>
+      </g>
+
+      <!-- Routing-only state -->
+      <rect x="52" y="622" width="620" height="66" rx="10" fill="#09202e" stroke="#22556a" stroke-width="1.2"/>
+      <text x="68" y="640" font-size="10.1" fill="#b9c9dc"><tspan fill="#63deec" font-weight="700" letter-spacing="0.9">ROUTING-ONLY</tspan><tspan> · Workflow OFF + Routing ON</tspan></text>
+      <text x="68" y="657" font-size="10" fill="#d3e0ef">Normal Hermes parent picks from the same alias table; no new plan, workflow, or Judge.</text>
+      <text x="68" y="673" font-size="10" fill="#d3e0ef">Existing pending plan/scaffold holds still block; workflow off is not a bypass.</text>
+
+      <!-- Routing off, workflow on -->
+      <rect x="688" y="622" width="310" height="66" rx="10" fill="#0b1f24" stroke="#28554e" stroke-width="1.2"/>
+      <text x="704" y="640" font-size="10.1" fill="#b9c9dc"><tspan fill="#6fe6b8" font-weight="700" letter-spacing="0.9">ROUTING OFF</tspan><tspan> · Workflow ON</tspan></text>
+      <text x="704" y="657" font-size="10" fill="#d3e0ef">Parent works solo; applicable Judge gates still apply.</text>
+      <text x="704" y="673" font-size="10" fill="#9fb4cd">No new worker delegation is started.</text>
+
+      <!-- 1. Parent alias selection -->
+      <g id="route-select">
+        <rect x="52" y="702" width="150" height="122" rx="10" fill="#0a1626"/>
+        <rect x="52" y="702" width="150" height="122" rx="10" fill="#31d3e6" fill-opacity="0.07" stroke="#31d3e6" stroke-opacity="0.65" stroke-width="1.3"/>
+        <text x="65" y="721" font-size="9" font-weight="700" letter-spacing="0.9" fill="#67e0ed">SELECT ALIAS</text>
+        <text x="65" y="742" font-size="13.4" font-weight="700" fill="#f4f9ff">Parent picks</text>
+        <text x="65" y="760" font-size="10.2" fill="#c9d8e9">Picks an exact alias</text>
+        <text x="65" y="775" font-size="10.2" fill="#c9d8e9">from the same table</text>
+        <text x="65" y="790" font-size="10.2" fill="#c9d8e9">when routing is ON</text>
+      </g>
+
+      <!-- 2. Exact policy bounds -->
+      <g id="route-policy">
+        <rect x="222" y="702" width="150" height="122" rx="10" fill="#0a1626"/>
+        <rect x="222" y="702" width="150" height="122" rx="10" fill="#f6b547" fill-opacity="0.08" stroke="#f6b547" stroke-opacity="0.7" stroke-width="1.3"/>
+        <text x="235" y="721" font-size="9" font-weight="700" letter-spacing="0.9" fill="#f8c56b">POLICY BOUNDS</text>
+        <text x="235" y="742" font-size="13.4" font-weight="700" fill="#f4f9ff">Policy gate</text>
+        <text x="235" y="760" font-size="10.2" fill="#e0d4ba">Exact alias · policy</text>
+        <text x="235" y="775" font-size="10.2" fill="#e0d4ba">provider · parallel</text>
+        <text x="235" y="790" font-size="10.2" fill="#e0d4ba">vision · request limits</text>
+      </g>
+
+      <!-- 3. Compatible bound host -->
+      <g id="route-host">
+        <rect x="392" y="702" width="150" height="122" rx="10" fill="#0a1626"/>
+        <rect x="392" y="702" width="150" height="122" rx="10" fill="#42d69e" fill-opacity="0.08" stroke="#42d69e" stroke-opacity="0.7" stroke-width="1.3"/>
+        <text x="405" y="721" font-size="9" font-weight="700" letter-spacing="0.9" fill="#6fe8b9">TRUST SEAL</text>
+        <text x="405" y="742" font-size="13.4" font-weight="700" fill="#f4f9ff">Compatible host</text>
+        <text x="405" y="760" font-size="10.2" fill="#c9d8e9">Seals worker tools</text>
+        <text x="405" y="775" font-size="10.2" fill="#c9d8e9">Text-only default</text>
+        <text x="405" y="790" font-size="10.2" fill="#c9d8e9">Optional web +</text>
+        <text x="405" y="805" font-size="10.2" fill="#c9d8e9">approved repo reads</text>
+      </g>
+
+      <!-- 4. Active worker and supervision -->
+      <g id="route-worker">
+        <rect x="562" y="702" width="150" height="122" rx="10" fill="#0a1626"/>
+        <rect x="562" y="702" width="150" height="122" rx="10" fill="#bda7ff" fill-opacity="0.08" stroke="#bda7ff" stroke-opacity="0.7" stroke-width="1.3"/>
+        <text x="575" y="721" font-size="9" font-weight="700" letter-spacing="0.9" fill="#cbb9ff">EXECUTE</text>
+        <text x="575" y="742" font-size="13.4" font-weight="700" fill="#f4f9ff">Active worker</text>
+        <text x="575" y="760" font-size="10.2" fill="#c9d8e9">Owning-chat</text>
+        <text x="575" y="775" font-size="10.2" fill="#c9d8e9">supervision: 15 min</text>
+        <text x="575" y="790" font-size="10.2" fill="#c9d8e9">Active workers only</text>
+      </g>
+
+      <text x="739.5" y="754" text-anchor="middle" font-size="9.2" fill="#9fe9c9">authorized</text>
+
+      <!-- External model providers -->
+      <g id="route-providers">
+        <rect x="766" y="702" width="232" height="122" rx="10" fill="#0e1a2b"/>
+        <rect x="766" y="702" width="232" height="122" rx="10" fill="#8ba3bf" fill-opacity="0.05" stroke="#8ba3bf" stroke-opacity="0.75" stroke-width="1.3" stroke-dasharray="5 4"/>
+        <text x="782" y="721" font-size="9" font-weight="700" letter-spacing="0.9" fill="#a8bdd6">EXTERNAL · MODELS</text>
+        <text x="782" y="744" font-size="13.4" font-weight="700" fill="#f4f9ff">Model providers</text>
+        <text x="782" y="763" font-size="10.4" fill="#c9d8e9">Receive only authorized</text>
+        <text x="782" y="778" font-size="10.4" fill="#c9d8e9">dispatch or review</text>
+        <text x="782" y="793" font-size="10.4" fill="#c9d8e9">payloads.</text>
+      </g>
+
+      <line x1="52" y1="836" x2="998" y2="836" stroke="#1e3249" stroke-width="1"/>
+      <text x="52" y="852" font-size="9.6" font-weight="700" letter-spacing="0.8" fill="#69e3b4">BOUND HOST</text>
+      <text x="136" y="852" font-size="10" fill="#d3e0ef">Seals tools: text-only default · optional web · approved repo reads.</text>
+      <text x="674" y="852" font-size="9.6" font-weight="700" letter-spacing="0.8" fill="#c7b3ff">SUPERVISION</text>
+      <text x="762" y="852" font-size="10" fill="#d3e0ef">15-min owning-chat supervision · active workers only.</text>
+    </g>
+
+    <!-- Legend and footer -->
+    <g id="legend">
+      <line x1="36" y1="886" x2="1014" y2="886" stroke="#1d3046" stroke-width="1"/>
+      <line x1="38" y1="903" x2="63" y2="903" stroke="#8ba3bf" stroke-width="1.6" marker-end="url(#arrow-slate)"/>
+      <text x="74" y="907" font-size="10" fill="#a9bcd2">flow / handoff</text>
+
+      <line x1="180" y1="903" x2="205" y2="903" stroke="#f6b547" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrow-amber)"/>
+      <text x="216" y="907" font-size="10" fill="#a9bcd2">conditional review</text>
+
+      <rect x="332" y="895" width="26" height="14" rx="4" fill="#101c2e" stroke="#8ba3bf" stroke-width="1.2" stroke-dasharray="3 3"/>
+      <text x="368" y="907" font-size="10" fill="#a9bcd2">external boundary</text>
+
+      <text x="1012" y="907" text-anchor="end" font-size="10" fill="#8fa6c0">Hermes host owns execution · Orchestra keeps profile-local policy + audit metadata.</text>
+    </g>
+  </g>
+</svg>

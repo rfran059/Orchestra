@@ -8,3 +8,10 @@ __pycache__/
 .env.*
 node_modules/
 .pytest_cache/
+
+# Local operator settings, exports, and trial evidence are not source assets.
+/.orchestra-local/
+/evidence/
+/operator-settings/
+/plugin-data/
+/trials/

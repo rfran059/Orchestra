@@ -1,0 +1,150 @@
+diff --git a/agent/subagents/config.py b/agent/subagents/config.py
+index a77e1856ae..faf44f16d2 100644
+--- a/agent/subagents/config.py
++++ b/agent/subagents/config.py
+@@ -117,6 +117,12 @@ def _get_independent_completions() -> bool:
+     completion messages that land as each finishes. Off = one consolidated message when the whole call is done."""
+     return is_truthy_value(_load_config().get("independent_completions", False))
+
++
++def _get_max_steps_per_task(config: dict) -> int:
++    """Ordered steps are opt-in; invalid settings must not enable them."""
++    value = config.get("max_steps_per_task", 0)
++    return value if type(value) is int and 0 <= value <= 12 else 0
++
+ # delegation.gateway_mode: "background" (alias "async") always detaches; "inline" joins in the turn; anything else is
+ # "auto". Read from the gateway turn's own (profile-scoped) user config, not from this process's config.
+ _GATEWAY_MODES = {"inline": True, "background": False, "async": False}
+diff --git a/agent/subagents/spawn.py b/agent/subagents/spawn.py
+index 7812d64938..7353ec31b3 100644
+--- a/agent/subagents/spawn.py
++++ b/agent/subagents/spawn.py
+@@ -683,7 +683,10 @@ def delegate_task(
+             max_iterations, default_max_iter,
+         )
+     max_children = _get_max_concurrent_children()
+-    task_list, err = _normalize_task_list(goal, context, tasks, output_schema, top_role, max_children)
++    task_list, err = _normalize_task_list(
++        goal, context, tasks, output_schema, top_role, max_children,
++        max_steps=delegate_tool_config._get_max_steps_per_task(cfg),
++    )
+     if not err:
+         task_schemas, err = _coerce_task_schemas(task_list, output_schema)
+     if not err:
+diff --git a/hermes_cli/config_defaults.py b/hermes_cli/config_defaults.py
+index 26af08ce17..b362d172c3 100644
+--- a/hermes_cli/config_defaults.py
++++ b/hermes_cli/config_defaults.py
+@@ -1313,6 +1313,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
+         "reasoning_effort": "",
+         # Max parallel children per batch AND concurrent background units (async beyond it runs sync). Floor 1.
+         "max_concurrent_children": 10,
++        "max_steps_per_task": 0,  # ordered checklist per worker: 0 = off, 1-12 = limit
+         "prefix_stagger_seconds": 0,  # max s siblings wait for the 1st child's 1st chunk (not a stagger); 0 = off
+         # Background fan-outs return as ONE message when the whole call finishes. true = each task
+         # (or `group`) returns on its own as it finishes — more new turns for the orchestrator.
+diff --git a/tools/delegate_task_tool.py b/tools/delegate_task_tool.py
+index 20076fe022..3ea35add56 100644
+--- a/tools/delegate_task_tool.py
++++ b/tools/delegate_task_tool.py
+@@ -6,7 +6,7 @@ from typing import Any
+ from agent.subagents import config as delegate_tool_config
+ from agent.subagents.spawn import delegate_task
+ from agent.subagents.config import _get_max_concurrent_children, _get_max_spawn_depth, _get_orchestrator_enabled
+-from tools.delegate_tool_tasks import _MAX_TASK_IMAGES
++from tools.delegate_tool_tasks import _MAX_STEP_BYTES, _MAX_TASK_IMAGES
+ from tools.registry import registry
+
+
+@@ -106,10 +106,19 @@ def _build_dynamic_schema_overrides() -> dict:
+     # The active delegation provider's per-task parameters and guidance (delegation.backend; none for the
+     # built-in default). Built from config with the rest of the definition, never per turn.
+     from agent.subagents.routes import schema_extension
+-    extra_params, addendum = schema_extension(delegate_tool_config._load_config())
+-    if extra_params:
+-        tasks = overrides_params["properties"]["tasks"]
+-        tasks["items"] = {**tasks["items"], "properties": {**tasks["items"]["properties"], **extra_params}}
++    cfg = delegate_tool_config._load_config()
++    extra_params, addendum = schema_extension(cfg)
++    step_limit = delegate_tool_config._get_max_steps_per_task(cfg)
++    if extra_params or step_limit:
++        properties = {**tasks["items"]["properties"], **extra_params}
++        if step_limit:
++            properties["steps"] = _p(
++                "array", "Ordered checklist for this one worker, not additional assignments.",
++                items=_p("string", f"Non-blank text, at most {_MAX_STEP_BYTES} UTF-8 bytes.",
++                         minLength=1, maxLength=_MAX_STEP_BYTES),
++                minItems=1, maxItems=step_limit,
++            )
++        tasks["items"] = {**tasks["items"], "properties": properties}
+     description = _build_top_level_description(independent_completions=independent_completions)
+     return {
+         "description": f"{description}\n{addendum}" if addendum else description,
+diff --git a/tools/delegate_tool_tasks.py b/tools/delegate_tool_tasks.py
+index f57ef569dc..d10b432e62 100644
+--- a/tools/delegate_tool_tasks.py
++++ b/tools/delegate_tool_tasks.py
+@@ -17,6 +17,7 @@ _TEMPLATE_MARKER_RE = re.compile(
+     r"<[A-Za-z][A-Za-z0-9]*(?:[ _-][A-Za-z0-9]+)+>|\{[A-Za-z][A-Za-z0-9]*(?:[ _-][A-Za-z0-9]+)+\}"
+ )
+ _MIN_BATCH_GOAL_LEN = 10
++_MAX_STEP_BYTES = 1024
+
+ def _recover_tasks_from_json_string(tasks: Any) -> tuple[Optional[list[dict[str, Any]]], Optional[str]]:
+     """``(parsed_list, None)`` for a JSON-array string, ``(None, error)`` for a bad string, ``(None, None)`` otherwise."""
+@@ -64,8 +65,40 @@ def _validate_batch_tasks(task_list: list[dict[str, Any]]) -> Optional[str]:
+             )
+     return None
+
++def _fold_task_steps(
++    tasks: list[dict[str, Any]], limit: int,
++) -> tuple[Optional[list[dict[str, Any]]], Optional[str]]:
++    """Fold an ordered checklist into the goal measured by routing and delivered to the child."""
++    if not limit or not any("steps" in task for task in tasks):
++        return tasks, None
++    result = []
++    for index, task in enumerate(tasks):
++        if "steps" not in task:
++            result.append(task)
++            continue
++        steps = task["steps"]
++        if not isinstance(steps, list) or not 1 <= len(steps) <= limit:
++            return None, f"Task {index} 'steps' must be an array of 1 to {limit} entries."
++        numbered = []
++        for number, step in enumerate(steps, 1):
++            if not isinstance(step, str) or not step.strip():
++                return None, f"Task {index} 'steps' entry {number} must be a non-empty string."
++            try:
++                size = len(step.encode("utf-8"))
++            except UnicodeError:
++                return None, f"Task {index} 'steps' entry {number} is not valid UTF-8."
++            if size > _MAX_STEP_BYTES:
++                return None, f"Task {index} 'steps' entry {number} exceeds {_MAX_STEP_BYTES} UTF-8 bytes."
++            numbered.append(f"{number}. " + "\n   ".join(step.strip().splitlines()))
++        entry = dict(task)
++        del entry["steps"]
++        entry["goal"] += "\n\nComplete these steps in order:\n" + "\n".join(numbered)
++        result.append(entry)
++    return result, None
++
++
+ def _normalize_task_list(
+-    goal, context, tasks, output_schema, top_role: str, max_children: int
++    goal, context, tasks, output_schema, top_role: str, max_children: int, *, max_steps: int = 0
+ ) -> tuple[Optional[list[dict[str, Any]]], Optional[str]]:
+     """``(task_list, None)`` from ``tasks=[...]`` or the legacy single ``goal``, else ``(None, error)``."""
+     recovered_tasks, tasks_error = _recover_tasks_from_json_string(tasks)
+@@ -98,11 +131,11 @@ def _normalize_task_list(
+     for i, task in enumerate(task_list):
+         if not isinstance(task, dict):
+             return None, f"Task {i} must be an object, got {type(task).__name__}."
+-        if not task.get("goal", "").strip():
++        if not isinstance(task.get("goal"), str) or not task["goal"].strip():
+             return None, f"Task {i} is missing a 'goal'."
+     # The single-goal form is exempt from the batch gate (short goals are valid there).
+     batch_error = _validate_batch_tasks(task_list) if isinstance(tasks, list) else None
+-    return (None, batch_error) if batch_error else (task_list, None)
++    return (None, batch_error) if batch_error else _fold_task_steps(task_list, max_steps)
+
+ def _coerce_task_schemas(
+     task_list: list[dict[str, Any]], output_schema: Optional[dict[str, Any]]

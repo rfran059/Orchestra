@@ -1,0 +1,425 @@
+diff --git a/agent/subagents/bound_outcome.py b/agent/subagents/bound_outcome.py
+index 43a929f..14f1120 100644
+--- a/agent/subagents/bound_outcome.py
++++ b/agent/subagents/bound_outcome.py
+@@ -51,6 +51,15 @@ class BoundChildOutcome:
+         self._closed = False
+         self._active = 0
+         self._terminal = None
++        self._release = None
++
++    def attach_release(self, release):
++        """Release a launch resource even if admission never reaches the callback."""
++        with self._lock:
++            if self._closed or self._release is not None:
++                return False
++            self._release = release
++            return True
+ 
+     def commit_started(self) -> bool:
+         with self._lock:
+@@ -85,9 +94,13 @@ class BoundChildOutcome:
+             publish(outcome)
+ 
+     def _take_notice(self):
+-        if self._closed and not self._active and self._started:
+-            publish, self._publish = self._publish, None
+-            return publish, self._terminal or "never_started"
++        if self._closed and not self._active:
++            release, self._release = self._release, None
++            if release is not None:
++                release()
++            if self._started:
++                publish, self._publish = self._publish, None
++                return publish, self._terminal or "never_started"
+         return None, None
+ 
+ 
+diff --git a/agent/subagents/bound_start.py b/agent/subagents/bound_start.py
+index c16d309..4e251bb 100644
+--- a/agent/subagents/bound_start.py
++++ b/agent/subagents/bound_start.py
+@@ -34,9 +34,10 @@ class BoundChildStart:
+     binding: DirectNamedChildBinding
+     commit: Callable[[tuple[str, str, str], float], bool] | None = field(repr=False)
+     outcome: BoundChildOutcome | None = field(default=None, repr=False, compare=False)
++    guard_basalt: bool = field(default=False, repr=False, compare=False)
+     _lock: Lock = field(default_factory=Lock, init=False, repr=False)
+ 
+-    def refusal(self, child) -> str | None:
++    def refusal(self, child, parent=None) -> str | None:
+         """Spend this launch opportunity once, even if the callback does not answer."""
+         with self._lock:
+             commit, self.commit = self.commit, None
+@@ -44,6 +45,17 @@ class BoundChildStart:
+             return "Bound child start was already attempted."
+         if not self._matches(child):
+             return "Bound child runtime no longer matches the approved route."
++        if self.guard_basalt:
++            from agent.subagents.orchestra_basalt import probe_refusal, reserve
++
++            release, reason = reserve(self.binding.model, parent)
++            if reason is not None:
++                return reason
++            if self.outcome is None or not self.outcome.attach_release(release):
++                release()
++                return "Basalt worker could not hold its model reservation."
++            if reason := probe_refusal(self.binding):
++                return reason
+         attestation = self.binding.attestation
+         deadline = time.monotonic() + _ADMISSION_TIMEOUT_S
+         try:
+diff --git a/agent/subagents/orchestra_basalt.py b/agent/subagents/orchestra_basalt.py
+new file mode 100644
+index 0000000..0a29cdd
+--- /dev/null
++++ b/agent/subagents/orchestra_basalt.py
+@@ -0,0 +1,116 @@
++"""Host-only reachability and residency for Orchestra's custom:basalt workers."""
++from ipaddress import ip_address
++import json
++from threading import BoundedSemaphore, Lock
++from urllib.parse import urlsplit
++import weakref
++
++import httpx
++
++from agent.deadline import run_bounded_sync
++
++SELECTOR = 'custom:basalt'
++PROOF = 'orchestra-basalt-residency-v1'
++_BUSY = 'Basalt is already serving another model for active work. Choose the same model or a hosted alias.'
++_UNAVAILABLE = 'Basalt is unavailable. Start or reconnect Basalt, or choose a hosted alias.'
++_LOCK = Lock()
++_ACTIVE = {}
++_PROBES = BoundedSemaphore(4)
++_TIMEOUT = 1.0
++_MAX_BODY = 256 * 1024
++
++
++def _addresses(base_url):
++    """Pin network destinations to literals. Never look a hostname up via DNS."""
++    url = urlsplit(base_url)
++    port = url.port
++    if (url.scheme not in ('http', 'https') or url.path.rstrip('/') not in ('', '/v1')
++            or url.username is not None or url.query or url.fragment or port == 0):
++        raise ValueError('invalid local endpoint')
++    host = url.hostname
++    suffix = f':{port}' if port else ''
++    if host in ('localhost', 'localhost.') and url.scheme == 'http':
++        return tuple(f'http://{address}{suffix}/v1/status' for address in ('127.0.0.1', '[::1]'))
++    address = ip_address(host)
++    if not address.is_loopback or '%' in host:
++        raise ValueError('invalid local endpoint')
++    authority = f'[{address}]' if address.version == 6 else str(address)
++    return (f'{url.scheme}://{authority}{suffix}/v1/status',)
++
++
++def _read_status(addresses, key):
++    if not _PROBES.acquire(blocking=False):
++        return None
++    try:
++        with httpx.Client(timeout=_TIMEOUT, trust_env=False, follow_redirects=False) as client:
++            for url in addresses:
++                try:
++                    with client.stream('GET', url, headers={'Authorization': f'Bearer {key}',
++                                                           'Accept-Encoding': 'identity'}) as reply:
++                        if reply.status_code != 200:
++                            return None
++                        body = bytearray()
++                        for chunk in reply.iter_raw():
++                            if len(body) + len(chunk) > _MAX_BODY:
++                                return None
++                            body.extend(chunk)
++                        return json.loads(body)
++                except httpx.ConnectError:
++                    continue  # An IPv6-only localhost server may refuse IPv4.
++    except (ValueError, RecursionError, httpx.HTTPError):
++        pass
++    finally:
++        _PROBES.release()
++    return None
++
++
++def probe_refusal(binding):
++    """Make one bounded, read-only status check using the bound host credential."""
++    try:
++        addresses = _addresses(binding.base_url)
++    except (TypeError, ValueError):
++        return 'Basalt requires a local loopback endpoint with a root or /v1 base URL.'
++    reply = run_bounded_sync(lambda: _read_status(addresses, binding.api_key), _TIMEOUT,
++                             label='orchestra-basalt-status')
++    data = None if reply.timed_out else reply.value
++    if type(data) is not dict or data.get('service') != 'basalt':
++        return _UNAVAILABLE
++    if data.get('paused') is True or data.get('external_sleep') is True:
++        return 'Basalt is paused or its GPU is held. Wake Basalt or choose a hosted alias.'
++    models = data.get('models')
++    matches = [m for m in models if type(m) is dict and m.get('id') == binding.model] if type(models) is list else []
++    status = matches[0].get('status') if len(matches) == 1 else None
++    if type(status) is not dict or status.get('value') not in ('loaded', 'unloaded', 'loading'):
++        return 'Basalt did not report the exact model as available. Check the alias or choose a hosted alias.'
++    activity = data.get('activity')
++    in_flight = activity.get('in_flight') if type(activity) is dict else None
++    if type(in_flight) is not int or in_flight < 0 or type(data.get('model')) is not str:
++        return _UNAVAILABLE
++    swap = data.get('swap')
++    if ((data['model'] != binding.model and (in_flight or data.get('loading') is True))
++            or (swap is not None and (type(swap) is not dict or swap.get('to') != binding.model))):
++        return _BUSY
++    return None
++
++
++def reserve(model, parent):
++    """Hold a model ID until this worker actually unwinds, not until a waiter returns."""
++    visited = set()
++    while parent is not None and id(parent) not in visited:
++        visited.add(id(parent))
++        if SELECTOR in (getattr(parent, 'requested_provider', None), getattr(parent, 'provider', None)):
++            if getattr(parent, 'model', None) != model:
++                return None, _BUSY
++        ref = getattr(parent, '_delegate_parent_ref', None)
++        parent = ref() if isinstance(ref, weakref.ReferenceType) else None
++    token = object()
++    with _LOCK:
++        if any(resident != model for resident in _ACTIVE.values()):
++            return None, _BUSY
++        _ACTIVE[token] = model
++
++    def release():
++        with _LOCK:
++            _ACTIVE.pop(token, None)
++
++    return release, None
+diff --git a/agent/subagents/routes.py b/agent/subagents/routes.py
+index 33da138..a4308f9 100644
+--- a/agent/subagents/routes.py
++++ b/agent/subagents/routes.py
+@@ -442,6 +442,8 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False):
+     binding = bind_direct_named_child(load_config(), selector, model)
+     attempt_id = uuid4().hex
+     observer = None
++    guard_basalt = backend == "orchestra" and selector == "custom:basalt"
++    audit_outcome = observe and getattr(invoke, "supports_outcome", False) is True
+ 
+     def valid_receipt(receipt, *, newly_recorded):
+         return (type(receipt) is dict and receipt.keys() == {"attempt_id", "at", "newly_recorded"}
+@@ -449,7 +451,7 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False):
+                 and type(receipt["at"]) is int and 0 <= receipt["at"] < 2**63
+                 and receipt["newly_recorded"] is newly_recorded)
+ 
+-    if observe and getattr(invoke, "supports_outcome", False) is True:
++    if audit_outcome:
+         origin = contextvars.copy_context()
+ 
+         def publish(outcome):
+@@ -476,6 +478,8 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False):
+             start_outcome_delivery(lambda: origin.run(send))
+ 
+         observer = BoundChildOutcome(publish)
++    elif guard_basalt:
++        observer = BoundChildOutcome(lambda _outcome: None)
+ 
+     def commit(attestation, deadline):
+         if time.monotonic() >= deadline or hermes_home_key(get_hermes_home()) != home:
+@@ -484,12 +488,19 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False):
+         if observer is not None:
+             if not observer.commit_started():
+                 return False
+-            method = "commit_bound_start_observed_v1"
+-        receipt = invoke(method, document, attempt_id, list(attestation), deadline=deadline)
++            if audit_outcome:
++                method = "commit_bound_start_observed_v1"
++        evidence = list(attestation)
++        if guard_basalt:
++            from agent.subagents.orchestra_basalt import PROOF
++
++            evidence.append(PROOF)
++        receipt = invoke(method, document, attempt_id, evidence, deadline=deadline)
+         return valid_receipt(receipt, newly_recorded=True)
+ 
+     return TaskRoute({"provider": "custom", "model": model}, {}, reasoning_effort=effort, label=alias,
+-                     backend=backend, allow_continuation=False, bound_start=BoundChildStart(binding, commit, observer))
++                     backend=backend, allow_continuation=False,
++                     bound_start=BoundChildStart(binding, commit, observer, guard_basalt=guard_basalt))
+ 
+ @contextlib.contextmanager
+ def _named_provider_lookup_scope():
+diff --git a/agent/subagents/spawn.py b/agent/subagents/spawn.py
+index 010e8f4..b2b6066 100644
+--- a/agent/subagents/spawn.py
++++ b/agent/subagents/spawn.py
+@@ -490,8 +490,11 @@ def _run_single_child(
+                     return (getattr(child, "_delegate_stop_requested", False) is True
+                             or getattr(child, "_interrupt_requested", False) is True)
+ 
+-                if not stopped() and (reason := bound_start.refusal(child)) is not None:
+-                    refused = "error", reason
++                if not stopped():
++                    reason = (bound_start.refusal(child, parent_agent) if bound_start.guard_basalt
++                              else bound_start.refusal(child))
++                    if reason is not None:
++                        refused = "error", reason
+                 if stopped():
+                     refused = "interrupted", "Bound child stopped before starting its conversation."
+         if refused is not None:
+diff --git a/tests/hermes_cli/test_orchestra_basalt.py b/tests/hermes_cli/test_orchestra_basalt.py
+new file mode 100644
+index 0000000..5b5b8db
+--- /dev/null
++++ b/tests/hermes_cli/test_orchestra_basalt.py
+@@ -0,0 +1,154 @@
++"""Exercises the single-resident Basalt launch guard against a real loopback service."""
++from contextlib import contextmanager
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from socket import socket
++from types import SimpleNamespace
++import json
++import threading
++import unittest
++import weakref
++from unittest.mock import patch
++
++from agent.subagents import orchestra_basalt as basalt
++from agent.subagents.bound_outcome import BoundChildOutcome
++from agent.subagents.bound_start import BoundChildStart
++
++
++@contextmanager
++def server(status=200, **changes):
++    reads = []
++    payload = dict(service='basalt', model='Qwen4', loaded=True, activity={'in_flight': 0},
++                   models=[{'id': name, 'status': {'value': 'loaded' if name == 'Qwen4' else 'unloaded'}}
++                           for name in ('Qwen4', 'Glimmer', 'Nemo')])
++    payload.update(changes)
++
++    class Handler(BaseHTTPRequestHandler):
++        def do_GET(self):
++            reads.append((self.path, self.headers.get('Authorization')))
++            data = json.dumps(payload).encode()
++            self.send_response(status)
++            self.send_header('Location', '/must-not-follow')
++            self.send_header('Content-Length', str(len(data)))
++            self.end_headers()
++            self.wfile.write(data)
++
++        def log_message(self, *_):
++            pass
++
++    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
++        thread = threading.Thread(target=http.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
++        thread.start()
++        try:
++            yield f'http://127.0.0.1:{http.server_port}/v1', reads
++        finally:
++            http.shutdown()
++            thread.join()
++
++
++def binding(url, model='Qwen4'):
++    return SimpleNamespace(base_url=url, model=model, api_key='loopback-fixture')
++
++
++class OrchestraBasaltTests(unittest.TestCase):
++    def test_exact_id_no_redirect_and_no_remote(self):
++        with server() as (url, reads):
++            self.assertIsNone(basalt.probe_refusal(binding(url)))
++            self.assertIn('exact model', basalt.probe_refusal(binding(url, 'qwen4')))
++            self.assertEqual([('/v1/status', 'Bearer loopback-fixture')] * 2, reads)
++        with server(status=302) as (url, reads):
++            self.assertIn('unavailable', basalt.probe_refusal(binding(url)))
++            self.assertEqual([('/v1/status', 'Bearer loopback-fixture')], reads)
++        self.assertIn('loopback', basalt.probe_refusal(binding('https://example.invalid/v1')))
++
++    def test_offline_busy_paused_and_external_hold(self):
++        with server(activity={'in_flight': 2}) as (url, _):
++            self.assertIsNone(basalt.probe_refusal(binding(url)))
++            self.assertIn('another model', basalt.probe_refusal(binding(url, 'Glimmer')))
++        with socket() as offline:
++            offline.bind(('127.0.0.1', 0))
++            self.assertIn('unavailable', basalt.probe_refusal(binding(f'http://127.0.0.1:{offline.getsockname()[1]}')))
++        with server(paused=True) as (url, _):
++            self.assertIn('paused', basalt.probe_refusal(binding(url)))
++        with server(external_sleep=True) as (url, _):
++            self.assertIn('paused', basalt.probe_refusal(binding(url)))
++        with server(models=[{'id': 'Qwen4', 'status': {'value': 'failed'}}]) as (url, _):
++            self.assertIn('exact model', basalt.probe_refusal(binding(url)))
++
++    def test_siblings_and_nested_different_models_cannot_swap(self):
++        one, err = basalt.reserve('Qwen4', None)
++        self.assertIsNone(err)
++        self.addCleanup(one)
++        two, err = basalt.reserve('Qwen4', None)
++        self.assertIsNone(err)
++        self.addCleanup(two)
++        self.assertIn('another model', basalt.reserve('Glimmer', None)[1])
++        one()
++        self.assertIn('another model', basalt.reserve('Nemo', None)[1])
++        two()
++        new, err = basalt.reserve('Glimmer', None)
++        self.assertIsNone(err)
++        self.addCleanup(new)
++
++        class Agent:
++            pass
++
++        local = Agent()
++        local.requested_provider, local.model = 'custom:basalt', 'Glimmer'
++        hosted = Agent()
++        hosted.requested_provider, hosted.model = 'custom:hosted', 'some-api-model'
++        hosted._delegate_parent_ref = weakref.ref(local)
++        new()
++        self.assertIn('another model', basalt.reserve('Nemo', hosted)[1])
++
++    def test_observer_holds_lease_until_conversation_unwinds(self):
++        release, _ = basalt.reserve('Qwen4', None)
++        self.addCleanup(release)
++        outcome = BoundChildOutcome(lambda _: None)
++        entered = threading.Event()
++        stop = threading.Event()
++        self.assertTrue(outcome.attach_release(release))
++        self.assertTrue(outcome.commit_started())
++
++        def run():
++            entered.set()
++            stop.wait(3)
++            return {'turn_exit_reason': 'text_response(finish_reason=stop)'}
++
++        worker = threading.Thread(target=lambda: outcome.run(run), daemon=True)
++        worker.start()
++        try:
++            self.assertTrue(entered.wait(3))
++            outcome.close()
++            self.assertIn('another model', basalt.reserve('Nemo', None)[1])
++        finally:
++            stop.set()
++            worker.join(3)
++        unlocked, err = basalt.reserve('Nemo', None)
++        self.assertIsNone(err)
++        self.addCleanup(unlocked)
++
++    def test_start_gate_probes_before_commit_and_recovers_without_a_restart(self):
++        commits = []
++
++        def start(url, model='Qwen4'):
++            bound = binding(url, model)
++            bound.attestation = ('custom:basalt', model, 'chat_completions')
++            outcome = BoundChildOutcome(lambda _: None)
++            self.addCleanup(outcome.close)
++            return BoundChildStart(bound, lambda proof, _: commits.append(proof) or True, outcome, guard_basalt=True)
++
++        with patch.object(BoundChildStart, '_matches', return_value=True):
++            with server(status=503) as (url, reads):
++                refused = start(url)
++                self.assertIn('unavailable', refused.refusal(object()))
++                refused.outcome.close()
++                self.assertEqual([], commits)
++                self.assertEqual(1, len(reads))
++            with server() as (url, reads):
++                first = start(url)
++                self.assertIsNone(first.refusal(object()))
++                self.assertIn('another model', start(url, 'Nemo').refusal(object()))
++                self.assertEqual(1, len(reads))
++                first.outcome.close()
++                self.assertIsNone(start(url, 'Nemo').refusal(object()))
++                self.assertEqual(['Qwen4', 'Nemo'], [x[1] for x in commits])

@@ -1,0 +1,360 @@
+diff --git a/agent/subagents/bound_outcome.py b/agent/subagents/bound_outcome.py
+index 14f1120..b05c157 100644
+--- a/agent/subagents/bound_outcome.py
++++ b/agent/subagents/bound_outcome.py
+@@ -51,14 +51,14 @@ class BoundChildOutcome:
+         self._closed = False
+         self._active = 0
+         self._terminal = None
+-        self._release = None
++        self._releases = []
+ 
+     def attach_release(self, release):
+-        """Release a launch resource even if admission never reaches the callback."""
++        """Release each launch resource even if admission never reaches the callback."""
+         with self._lock:
+-            if self._closed or self._release is not None:
++            if self._closed:
+                 return False
+-            self._release = release
++            self._releases.append(release)
+             return True
+ 
+     def commit_started(self) -> bool:
+@@ -95,8 +95,8 @@ class BoundChildOutcome:
+ 
+     def _take_notice(self):
+         if self._closed and not self._active:
+-            release, self._release = self._release, None
+-            if release is not None:
++            releases, self._releases = self._releases, []
++            for release in reversed(releases):
+                 release()
+             if self._started:
+                 publish, self._publish = self._publish, None
+diff --git a/agent/subagents/bound_start.py b/agent/subagents/bound_start.py
+index c290199..664f813 100644
+--- a/agent/subagents/bound_start.py
++++ b/agent/subagents/bound_start.py
+@@ -15,6 +15,15 @@ if TYPE_CHECKING:
+ _ADMISSION_TIMEOUT_S = 8.0
+ _ADMISSION_SLOTS = BoundedSemaphore(8)
+ _CAPACITY_EXHAUSTED = object()
++PROVIDER_GUARD_V1 = True
++PROVIDER_GUARD_DISTINCT_MODELS_V1 = True
++PROVIDER_GUARD_PROOF = "orchestra-provider-guard-distinct-models-v1"
++
++
++@dataclass(frozen=True, slots=True)
++class ProviderGuard:
++    check_availability: bool
++    limit: int | None
+ 
+ 
+ def _commit_with_capacity(commit, attestation, deadline):
+@@ -36,6 +45,8 @@ class BoundChildStart:
+     outcome: BoundChildOutcome | None = field(default=None, repr=False, compare=False)
+     guard_basalt: bool = field(default=False, repr=False, compare=False)
+     alias_parallel: int | None = field(default=None, repr=False, compare=False)
++    orchestra: bool = field(default=False, repr=False, compare=False)
++    provider_guard: ProviderGuard | None = field(default=None, repr=False, compare=False)
+     _lock: Lock = field(default_factory=Lock, init=False, repr=False)
+ 
+     def refusal(self, child, parent=None) -> str | None:
+@@ -46,6 +57,27 @@ class BoundChildStart:
+             return "Bound child start was already attempted."
+         if not self._matches(child):
+             return "Bound child runtime no longer matches the approved route."
++        if self.orchestra:
++            from agent.subagents.orchestra_provider_slots import reserve_provider_slot
++
++            guard = self.provider_guard
++            if guard is not None and guard.check_availability:
++                from agent.subagents.orchestra_provider_readiness import get_model_inventory
++
++                status, models = get_model_inventory(self.binding)
++                if status == "offline":
++                    return "Orchestra provider is offline."
++                if status != "online":
++                    return "Orchestra provider availability is unknown. Retry the launch."
++                if self.binding.model not in models:
++                    return "Orchestra provider did not list the exact model."
++            release, reason = reserve_provider_slot(
++                self.binding.selector, self.binding.model, guard.limit if guard else None)
++            if reason is not None:
++                return reason
++            if self.outcome is None or not self.outcome.attach_release(release):
++                release()
++                return "Orchestra worker could not hold its provider reservation."
+         if self.guard_basalt:
+             from agent.subagents.orchestra_basalt import probe_refusal, reserve
+ 
+@@ -57,6 +89,8 @@ class BoundChildStart:
+                 return "Basalt worker could not hold its model reservation."
+             if reason := probe_refusal(self.binding):
+                 return reason
++        if self.orchestra and not self._matches(child):
++            return "Bound child runtime changed before admission."
+         attestation = self.binding.attestation
+         deadline = time.monotonic() + _ADMISSION_TIMEOUT_S
+         try:
+diff --git a/agent/subagents/orchestra_provider_readiness.py b/agent/subagents/orchestra_provider_readiness.py
+new file mode 100644
+index 0000000..80895c2
+--- /dev/null
++++ b/agent/subagents/orchestra_provider_readiness.py
+@@ -0,0 +1,118 @@
++"""Hermes-host-only registry probe. Pass only a binding from bind_direct_named_child."""
++from __future__ import annotations
++
++from contextlib import contextmanager
++from errno import ECONNREFUSED
++import json
++import logging
++from threading import BoundedSemaphore, Lock, current_thread
++from time import monotonic
++from typing import TYPE_CHECKING
++
++import httpx
++
++from agent.deadline import run_bounded_sync
++
++if TYPE_CHECKING:
++    from hermes_cli.runtime_provider_custom import DirectNamedChildBinding
++
++_UNKNOWN = ('unknown', frozenset())
++_OFFLINE = ('offline', frozenset())
++_LABEL = 'orchestra-provider-inventory'
++_WALL_TIMEOUT = 3.0  # Windows loopback refusal can take ~2 seconds.
++_IO_TIMEOUT = 3.0
++_MAX_BODY = 256 * 1024
++_PROBES = BoundedSemaphore(4)
++_LOG_LOCK = Lock()
++_log_users = 0
++
++
++def _allow_log(_record):
++    return current_thread().name != f'deadline-{_LABEL}'
++
++
++@contextmanager
++def _quiet_http():
++    """Suppress pinned HTTPX/HTTPCore request traces only on probe workers."""
++    global _log_users
++    # Direct HTTP/1.1 only; these are the pinned libraries' emitting loggers.
++    loggers = tuple(map(logging.getLogger, ('httpx', 'httpcore.connection', 'httpcore.http11')))
++    with _LOG_LOCK:
++        if not _log_users:
++            for logger in loggers:
++                logger.addFilter(_allow_log)
++        _log_users += 1
++    try:
++        yield
++    finally:
++        with _LOG_LOCK:
++            _log_users -= 1
++            if not _log_users:
++                for logger in loggers:
++                    logger.removeFilter(_allow_log)
++
++
++def _refused(exc: httpx.ConnectError) -> bool:
++    while exc is not None:
++        # Pinned httpcore wraps the OS error as an argument; httpx wraps that as a cause.
++        error = exc.args[0] if exc.args and isinstance(exc.args[0], OSError) else exc
++        if isinstance(error, OSError) and (
++            error.errno in (ECONNREFUSED, 10061) or getattr(error, 'winerror', None) == 10061
++        ):
++            return True
++        exc = exc.__cause__
++    return False
++
++
++def _invalid_constant(_value):
++    raise ValueError('invalid JSON constant')
++
++
++def _catalog(body: bytearray) -> tuple[str, frozenset[str]]:
++    payload = json.loads(body, parse_constant=_invalid_constant)
++    if (not isinstance(payload, dict) or 'error' in payload
++            or payload.get('object', 'list') != 'list'):
++        return _UNKNOWN
++    rows = payload.get('data')
++    if not isinstance(rows, list) or not rows:
++        return _UNKNOWN
++    ids = set()
++    for row in rows:
++        model = row.get('id') if isinstance(row, dict) else None
++        if not isinstance(model, str) or not model or model != model.strip():
++            return _UNKNOWN
++        ids.add(model)
++    return 'online', frozenset(ids)
++
++
++def _probe(binding: DirectNamedChildBinding, deadline: float) -> tuple[str, frozenset[str]]:
++    if not _PROBES.acquire(blocking=False):
++        return _UNKNOWN
++    try:
++        with _quiet_http(), httpx.Client(timeout=_IO_TIMEOUT, trust_env=False, follow_redirects=False) as client:
++            with client.stream('GET', binding.base_url.rstrip('/') + '/models', headers={
++                'Authorization': f'Bearer {binding.api_key}',
++                'Accept': 'application/json',
++                'Accept-Encoding': 'identity',
++            }) as response:
++                if response.status_code != 200 or response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
++                    return _UNKNOWN
++                body = bytearray()
++                for chunk in response.iter_raw():
++                    if len(body) + len(chunk) > _MAX_BODY or monotonic() >= deadline:
++                        return _UNKNOWN
++                    body.extend(chunk)
++                return _catalog(body)
++    except httpx.ConnectError as exc:
++        return _OFFLINE if _refused(exc) else _UNKNOWN
++    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, RecursionError):
++        return _UNKNOWN
++    finally:
++        _PROBES.release()
++
++
++def get_model_inventory(binding: DirectNamedChildBinding) -> tuple[str, frozenset[str]]:
++    """Probe the bound API root; the caller checks exact model membership separately."""
++    deadline = monotonic() + _WALL_TIMEOUT
++    result = run_bounded_sync(lambda: _probe(binding, deadline), _WALL_TIMEOUT, label=_LABEL)
++    return _UNKNOWN if result.timed_out or monotonic() >= deadline else result.value
+diff --git a/agent/subagents/orchestra_provider_slots.py b/agent/subagents/orchestra_provider_slots.py
+new file mode 100644
+index 0000000..023d853
+--- /dev/null
++++ b/agent/subagents/orchestra_provider_slots.py
+@@ -0,0 +1,49 @@
++"""Process-local distinct-model leases for named Orchestra providers."""
++
++from collections.abc import Callable
++from threading import Lock
++
++_LOCK = Lock()
++_ACTIVE: dict[str, dict[str, set[object]]] = {}
++
++
++def reserve_provider_slot(
++    selector: str, model: str, limit: int | None
++) -> tuple[Callable[[], None] | None, str | None]:
++    """Reserve one worker lease under a distinct exact-model cap.
++
++    The cap counts exact model IDs simultaneously held under one canonical
++    selector, not workers. Additional workers for an already held model are
++    always admitted; a new model is refused when adding it would exceed the
++    cap. Uncapped leases still count toward later capped requests, lowering a
++    cap does not interrupt current work, and the caller owns the lease until
++    the worker actually unwinds. Releasing the same lease more than once is a
++    no-op.
++    """
++    token = object()
++    with _LOCK:
++        models = _ACTIVE.get(selector)
++        holders = models.get(model) if models is not None else None
++        if holders is None:
++            if limit is not None and models is not None and len(models) >= limit:
++                return None, "Orchestra provider has reached its simultaneous distinct model limit."
++            if models is None:
++                models = _ACTIVE[selector] = {}
++            holders = models[model] = set()
++        holders.add(token)
++
++    def release() -> None:
++        with _LOCK:
++            current = _ACTIVE.get(selector)
++            if current is None:
++                return
++            holders = current.get(model)
++            if holders is None or token not in holders:
++                return
++            holders.remove(token)
++            if not holders:
++                del current[model]
++                if not current:
++                    del _ACTIVE[selector]
++
++    return release, None
+diff --git a/agent/subagents/routes.py b/agent/subagents/routes.py
+index 9f8f95d..1d0170d 100644
+--- a/agent/subagents/routes.py
++++ b/agent/subagents/routes.py
+@@ -25,7 +25,7 @@ from agent.delegation_provider import (
+ )
+ from hermes_cli.fallback_config import get_fallback_chain
+ from agent.subagents.bound_outcome import BoundChildOutcome, start_outcome_delivery
+-from agent.subagents.bound_start import BoundChildStart
++from agent.subagents.bound_start import BoundChildStart, PROVIDER_GUARD_PROOF, ProviderGuard
+ from agent.subagents.config import _resolve_delegation_credentials
+ 
+ logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
+@@ -428,10 +428,12 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False):
+         if type(refusal) is str and refusal == "admission_limit":
+             raise DelegationRouteError("The delegation backend refused a bound start (admission_limit).")
+     required = set(_BOUND_PROPOSAL_FIELDS)
+-    keys = document.keys() if document is not None else ()
+-    has_slots = backend == "orchestra" and keys == required | {"parallel"}
+-    if keys != required and not has_slots:
++    keys = set(document) if document is not None else set()
++    orchestra = backend == "orchestra"
++    optional = {"parallel", "provider_guard"} if orchestra else set()
++    if not required <= keys <= required | optional:
+         raise DelegationRouteError("Invalid bound-start proposal from the delegation backend.")
++    has_slots = "parallel" in keys
+     revision, role, alias, selector, model, effort = (document[k] for k in _BOUND_PROPOSAL_FIELDS)
+     parallel = document["parallel"] if has_slots else None
+     if (type(revision) is not int or not 0 <= revision < 2**63
+@@ -442,12 +444,23 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False):
+             or (has_slots and (type(parallel) is not int or not 0 <= parallel <= 1_000_000))
+             or (effort is not None and (type(effort) is not str or effort not in ("none", *VALID_REASONING_EFFORTS)))):
+         raise DelegationRouteError("Invalid bound-start proposal from the delegation backend.")
++    provider_guard = None
++    if "provider_guard" in keys:
++        raw = document["provider_guard"]
++        if type(raw) is not dict or raw.keys() != {"check_availability", "limit"}:
++            raise DelegationRouteError("Invalid Orchestra provider guard in bound-start proposal.")
++        check, limit = raw["check_availability"], raw["limit"]
++        if (type(check) is not bool or (limit is not None and (type(limit) is not int or not 1 <= limit <= 1_000_000))
++                or (not check and limit is None)):
++            raise DelegationRouteError("Invalid Orchestra provider guard in bound-start proposal.")
++        provider_guard = ProviderGuard(check, limit)
++        document["provider_guard"] = {"check_availability": check, "limit": limit}
+     if lookup(selector) != {"status": "named", "selector": selector}:
+         raise DelegationRouteError("Bound child requires a proven named declaration.")
+     binding = bind_direct_named_child(load_config(), selector, model)
+     attempt_id = uuid4().hex
+     observer = None
+-    guard_basalt = backend == "orchestra" and selector == "custom:basalt"
++    guard_basalt = orchestra and selector == "custom:basalt"
+     audit_outcome = observe and getattr(invoke, "supports_outcome", False) is True
+ 
+     def valid_receipt(receipt, *, newly_recorded):
+@@ -483,7 +496,7 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False):
+             start_outcome_delivery(lambda: origin.run(send))
+ 
+         observer = BoundChildOutcome(publish)
+-    elif guard_basalt:
++    elif orchestra:
+         observer = BoundChildOutcome(lambda _outcome: None)
+ 
+     def commit(attestation, deadline):
+@@ -500,13 +513,16 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False):
+             from agent.subagents.orchestra_basalt import PROOF
+ 
+             evidence.append(PROOF)
++        if provider_guard is not None:
++            evidence.append(PROVIDER_GUARD_PROOF)
+         receipt = invoke(method, document, attempt_id, evidence, deadline=deadline)
+         return valid_receipt(receipt, newly_recorded=True)
+ 
+     return TaskRoute({"provider": "custom", "model": model}, {}, reasoning_effort=effort, label=alias,
+                      backend=backend, allow_continuation=False,
+                      bound_start=BoundChildStart(binding, commit, observer, guard_basalt=guard_basalt,
+-                                                alias_parallel=parallel))
++                                                alias_parallel=parallel, orchestra=orchestra,
++                                                provider_guard=provider_guard))
+ 
+ @contextlib.contextmanager
+ def _named_provider_lookup_scope():

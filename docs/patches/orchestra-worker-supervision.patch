@@ -1,0 +1,2862 @@
+diff --git a/agent/completion_notices/rendering.py b/agent/completion_notices/rendering.py
+index de57988699..004bd3785e 100644
+--- a/agent/completion_notices/rendering.py
++++ b/agent/completion_notices/rendering.py
+@@ -75,6 +75,8 @@ def is_child_process_notification(evt: dict) -> bool:
+ 
+ def should_surface_notification(evt: dict, *, surface_child: bool | None = None) -> bool:
+     """Shared policy; callers must first enter the event's owning profile scope."""
++    if evt.get("type") == "worker_supervision" and evt.get("_supervision_invalidated"):
++        return False
+     if not is_child_process_notification(evt):
+         return True
+     if surface_child is None:
+@@ -523,7 +525,22 @@ class WakeNoticeKind:
+     opt_in: bool = True
+ 
+ 
+-WAKE_NOTICE_KINDS = {"hook_wake": WakeNoticeKind(_format_hook_wake, hook_wake_display_text)}
++def _format_worker_supervision(evt: dict) -> str:
++    from agent.subagents.supervision import render_supervision_notice
++    return render_supervision_notice(evt)
++
++
++def worker_supervision_display_text(evt: dict) -> str:
++    from agent.subagents.supervision import supervision_display_text
++    return supervision_display_text(evt)
++
++
++WAKE_NOTICE_KINDS = {
++    "hook_wake": WakeNoticeKind(_format_hook_wake, hook_wake_display_text),
++    # Host overlay check-in, not a user-configured wake: background_process_notifications: off
++    # intentionally suppresses it along with other background-process chatter (opt_in=False).
++    "worker_supervision": WakeNoticeKind(_format_worker_supervision, worker_supervision_display_text, opt_in=False),
++}
+ # Async-delegation results are results the user asked for, never chatter to opt out of.
+ OPT_IN_WAKE_TYPES = frozenset({"async_delegation", *(t for t, kind in WAKE_NOTICE_KINDS.items() if kind.opt_in)})
+ 
+@@ -631,6 +648,8 @@ def format_process_notification(evt: dict) -> str | None:
+     if evt_type == "async_delegation":
+         return _format_async_delegation(evt)
+     if (kind := WAKE_NOTICE_KINDS.get(evt_type)) is not None:
++        if evt_type == "worker_supervision" and evt.get("_supervision_invalidated"):
++            return None
+         return kind.render(evt)
+     _sid, _cmd = evt.get("session_id", "unknown"), evt.get("command", "unknown")
+     _attribution = _delegation_attribution_line(evt)
+diff --git a/agent/subagents/background.py b/agent/subagents/background.py
+index 41b4b1a568..e649404e44 100644
+--- a/agent/subagents/background.py
++++ b/agent/subagents/background.py
+@@ -906,6 +906,7 @@ def registered_dispatches(units, *, max_async_children, capacity_error, unwithdr
+             handle = _submit_dispatch(record, runner, max(max_async_children, live_units))
+             if handle["status"] == "dispatched":
+                 _log_dispatched(record)
++                _start_supervision_for_record(record)
+             return handle
+ 
+         try:
+@@ -927,6 +928,37 @@ def _log_dispatched(record: dict[str, Any]) -> None:
+                     delegation_id, session_key, (record["goal"] or "")[:80])
+ 
+ 
++def _start_supervision_for_record(record: dict[str, Any]) -> None:
++    """Start the host-local SC7 supervisor only for a host-scoped Orchestra dispatch."""
++    if not record.get("supervision_scope"):
++        return
++    try:
++        from agent.subagents.supervision import ensure_supervision_started
++        ensure_supervision_started()
++    except Exception:
++        logger.debug("Worker supervision could not start", exc_info=True)
++
++
++def _note_supervision_terminal(scope: Any) -> None:
++    if not scope:
++        return
++    try:
++        from agent.subagents.supervision import note_supervision_terminal
++        note_supervision_terminal(scope)
++    except Exception:
++        logger.debug("Worker supervision could not clear a terminal owner", exc_info=True)
++
++
++def _invalidate_supervision_scope(scope: Any) -> None:
++    if not scope:
++        return
++    try:
++        from agent.subagents.supervision import invalidate_supervision_scope
++        invalidate_supervision_scope(scope)
++    except Exception:
++        logger.debug("Worker supervision could not invalidate a stop/timeout", exc_info=True)
++
++
+ def _dispatch(*, runner, max_async_children, capacity_error, **kwargs) -> dict[str, Any]:
+     with registered_dispatches([kwargs], max_async_children=max_async_children, capacity_error=capacity_error) as submit:
+         return submit(kwargs["delegation_id"], runner)
+@@ -988,8 +1020,13 @@ def _dispatch_record(
+     progress_fn: Optional[Callable[[], tuple]], slot_key: Optional[str] = None,
+     task_indexes: Optional[list[int]] = None,
+     task_transcripts: Optional[dict[str, str]] = None,
++    supervision_scope: Optional[dict[str, str]] = None,
+ ) -> dict[str, Any]:
+     is_batch = goals is not None
++    scope = None
++    if supervision_scope is not None:
++        from agent.subagents.supervision import _clean_scope
++        scope = _clean_scope(supervision_scope)
+     return {
+         "delegation_id": delegation_id, "goal": goal, **({"goals": list(goals)} if is_batch else {}),
+         "context": context, "toolsets": list(toolsets) if toolsets else None, "role": role, "model": model,
+@@ -1004,6 +1041,9 @@ def _dispatch_record(
+            if task_transcripts else {}),
+         # Which of the call's ``goals`` this unit runs (None = all of them).
+         **({"task_indexes": list(task_indexes)} if task_indexes is not None else {}),
++        # Host-owned SC7 scope (admitted Orchestra bound route + profile + trusted owner SID);
++        # absent for unbound/other backends so they stay unsupervised.
++        **({"supervision_scope": scope} if scope else {}),
+         # The one stale-monitor thread serves every profile and starts with an empty Context;
+         # a forced finalization runs under the dispatcher's so it settles the same state.db.
+         "_context": contextvars.copy_context(),
+@@ -1123,6 +1163,7 @@ def dispatch_async_delegation_batch(
+     progress_fn: Optional[Callable[[], tuple]] = None, slot_key: Optional[str] = None,
+     task_indexes: Optional[list[int]] = None,
+     task_transcripts: Optional[dict[str, str]] = None, registration: Optional[Callable] = None,
++    supervision_scope: Optional[dict[str, str]] = None,
+ ) -> dict[str, Any]:
+     """Dispatch a fan-out unit (a whole batch, or one ``group`` of a delegate_task call) as ONE
+     background unit: ``runner`` runs its tasks and returns the combined ``{"results": [...],
+@@ -1135,7 +1176,7 @@ def dispatch_async_delegation_batch(
+     if registration is not None:
+         return registration(delegation_id, runner)
+     unit = dict(delegation_id=delegation_id, model=model, interrupt_fn=interrupt_fn, progress_fn=progress_fn,
+-                task_indexes=task_indexes, task_transcripts=task_transcripts)
++                task_indexes=task_indexes, task_transcripts=task_transcripts, supervision_scope=supervision_scope)
+     with registered_batch(
+         [unit], goals=goals, context=context, toolsets=toolsets, role=role, session_key=session_key,
+         parent_session_id=parent_session_id, origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
+@@ -1186,6 +1227,8 @@ def _finalize(delegation_id: str, result: Any, status: str) -> None:
+             _records[delegation_id].pop("_context", None)
+             _records[delegation_id].pop("_finished_children", None)
+         _prune_completed_locked()
++    # Last-child finalization (completion, stop, or stall/timeout) invalidates a pending check-in.
++    _note_supervision_terminal(snapshot.get("supervision_scope"))
+ 
+ 
+ def completion_event(record: dict[str, Any], result: dict[str, Any], status: str) -> tuple[dict, dict, bool]:
+@@ -1505,6 +1548,8 @@ def _interrupt_records(targets: list[dict[str, Any]], caller: str, reason: str,
+         lease = record.get("_approval_lease")
+         if lease is not None:
+             lease.release()
++        # A stop/timeout boundary never leaves a queued check-in eligible for delivery.
++        _invalidate_supervision_scope(record.get("supervision_scope"))
+     count = sum(
+         _call_interrupt(r.get("interrupt_fn"), "%s: %s interrupt failed: %s", caller, r.get("delegation_id"))
+         for r in targets)
+diff --git a/agent/subagents/batch.py b/agent/subagents/batch.py
+index aac7431de1..53edb7086a 100644
+--- a/agent/subagents/batch.py
++++ b/agent/subagents/batch.py
+@@ -465,6 +465,34 @@ def _units_of(batch: _Batch) -> list[_Batch]:
+         members.setdefault(key, []).append((i, t, c))
+     return [replace(batch, children=ch, group=(key[1] if key[0] == "g" else None)) for key, ch in members.items()]
+ 
++def _supervision_scope(unit: _Batch) -> Optional[dict[str, str]]:
++    """Host-owned SC7 scope for an Orchestra bound-start unit, derived from built children + parent state.
++
++    Never reads model task fields: the child's bound-start gate and route report were set by the
++    host's spawn path, and the owner id is the trusted parent session id.  A route that is not the
++    admitted Orchestra backend, or a parent that was not built on it, stays unsupervised.
++    """
++    from agent.subagents.bound_start import BoundChildStart
++    from agent.subagents.supervision import ORCHESTRA_BACKEND
++    from hermes_constants import get_hermes_home, hermes_home_key
++
++    parent = unit.parent_agent
++    parent_sid = getattr(parent, "session_id", None)
++    if type(parent_sid) is not str or not parent_sid.strip():
++        return None
++    if getattr(parent, "_delegation_backend", None) != ORCHESTRA_BACKEND:
++        return None
++    for _, _, child in unit.children:
++        state = getattr(child, "__dict__", {})
++        if type(state.get("_delegate_bound_start")) is not BoundChildStart:
++            return None
++        route = state.get("_delegate_route")
++        if type(route) is not dict or route.get("backend") != ORCHESTRA_BACKEND:
++            return None
++    return {"backend": ORCHESTRA_BACKEND, "owner_sid": parent_sid.strip(),
++            "profile_home": hermes_home_key(get_hermes_home())}
++
++
+ def _unit_fields(unit: _Batch, unit_id: Optional[str]) -> dict:
+     child_agents = [c for (_, _, c) in unit.children]
+ 
+@@ -483,6 +511,7 @@ def _unit_fields(unit: _Batch, unit_id: Optional[str]) -> dict:
+                           if i < len(unit.live_writers) and unit.live_writers[i] is not None
+                           and unit.live_writers[i].path is not None},
+         progress_fn=lambda: _batch_progress_token(child_agents),
++        supervision_scope=_supervision_scope(unit),
+     )
+ 
+ 
+diff --git a/gateway/run_notifications.py b/gateway/run_notifications.py
+index c25d01940e..b551cf9618 100644
+--- a/gateway/run_notifications.py
++++ b/gateway/run_notifications.py
+@@ -182,6 +182,11 @@ def _watch_notification_metadata(evt: dict, source) -> dict[str, Any]:
+         metadata["requester_user_id"] = requester_user_id
+     if completion_ids := evt.get("completion_ids"):
+         metadata["gateway_completion_ids"] = list(completion_ids)
++    if evt.get("type") == "worker_supervision":
++        from agent.subagents.supervision import supervision_guard_from_event
++        guard = supervision_guard_from_event(evt)
++        if guard is not None:
++            metadata["worker_supervision_guard"] = guard
+     return metadata
+ 
+ 
+@@ -733,6 +738,10 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+             if scope is None:
+                 continue  # only this event: the rest of the batch still delivers
+             async with scope:
++                if evt.get("type") == "worker_supervision":
++                    from agent.subagents.supervision import validate_supervision_event
++                    if not validate_supervision_event(evt):
++                        continue
+                 if not should_surface_notification(evt):
+                     continue
+                 if self._load_background_notifications_mode() == "off" and evt.get("type") not in OPT_IN_WAKE_TYPES:
+@@ -918,6 +927,10 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+         Not transactional: a crash after acceptance can replay (at-least-once).
+         """
+         from gateway.wake import WakeNotAccepted, adapter_supports_push, admit_internal_event
++        if evt.get("type") == "worker_supervision":
++            from agent.subagents.supervision import validate_supervision_event
++            if not validate_supervision_event(evt):
++                return None  # stale/late check-in: terminal, never requeued
+         restore_completion_route(self, str(evt.get("session_key") or ""))  # watch notices and heartbeats too
+         queued, evt = evt, await follow_detached_pin(self, evt)  # the drain reads its verdict off *queued*
+         source = await asyncio.to_thread(self._build_process_event_source, evt)
+@@ -1036,7 +1049,11 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+         # A liveness tick is one watch event like a match: without an identity the session authority
+         # refuses it and the drain requeues it forever.
+         if evt_type in {"watch_match", "watch_disabled", "heartbeat", *WAKE_NOTICE_KINDS} and evt.get("event_id"):
+-            return (evt_type, str(evt["session_id"]), str(evt["event_id"]))
++            route_ref = str(evt.get("session_id") or evt.get("owner_sid") or evt.get("parent_session_id")
++                            or evt.get("session_key") or evt.get("owner_key") or "")
++            if not route_ref:
++                return None
++            return (evt_type, route_ref, str(evt["event_id"]))
+         if evt_type == "completion":
+             return process_completion_identity(str(evt.get("session_id") or ""), evt.get("started_at"))
+         return None
+diff --git a/gateway/session_authority.py b/gateway/session_authority.py
+index f10a9c2a9a..4ad3261fb0 100644
+--- a/gateway/session_authority.py
++++ b/gateway/session_authority.py
+@@ -1555,6 +1555,10 @@ class SessionAuthority:
+             first = session_queue_hold.next_queued(pending)
+             if await session_queue_hold.drain_holds_head(self, ref, live, first):
+                 return 'held', first
++            if first is not None:
++                from gateway.session_automation import supervision_row_is_stale
++                if supervision_row_is_stale(first):
++                    return 'supervision_stale', first
+             from gateway.config import Platform
+             if live.source.platform == Platform.LOCAL:
+                 # A reasoning command or a model pick made while the previous turn ran lands here, at the
+@@ -1789,6 +1793,11 @@ class SessionAuthority:
+                 if session_queue_hold.holds_head(live, first):
+                     return None
+                 continue
++            if row == 'supervision_stale':
++                # A check-in whose captured workers ended before its turn was claimed is terminal:
++                # cancel that FIFO head and let the successor earn its own claim.
++                await self._refuse_head(ref, first['admission_id'], 'admission_conflict')
++                continue
+             if row != 'classic_busy':
+                 return row, first
+             if self._drain_stopping(ref, live):
+diff --git a/gateway/session_automation.py b/gateway/session_automation.py
+index 82cbc85cea..525f86981c 100644
+--- a/gateway/session_automation.py
++++ b/gateway/session_automation.py
+@@ -115,6 +115,12 @@ async def admit_process_notice(runner, authority, adapter, event, evt):
+                                             'omitted': int(evt.get('omitted') or 0)}
+         if evt.get('_replaces'):
+             return await authority.admit_automation(adapter, event, identity, replaces=evt['_replaces'])
++    if evt.get('type') == 'worker_supervision':
++        from agent.subagents.supervision import validate_supervision_event
++        if not validate_supervision_event(evt):
++            return None  # stale/late check-in: terminal, never queued
++        return await authority.admit_automation(
++            adapter, event, identity, coalesce=_supervision_coalesce(evt))
+     if evt.get('type') != 'completion':
+         return await authority.admit_automation(adapter, event, identity)
+     async with _heartbeat_lock(runner):
+@@ -123,6 +129,40 @@ async def admit_process_notice(runner, authority, adapter, event, evt):
+         return receipt
+ 
+ 
++def _identity_producer(identity) -> str | None:
++    try:
++        parts = json.loads(identity) if isinstance(identity, str) and identity.startswith('[') else None
++    except (TypeError, ValueError):
++        return None
++    return parts[0] if isinstance(parts, list) and parts and isinstance(parts[0], str) else None
++
++
++def _supervision_coalesce(evt):
++    """One queued worker check-in per exact host owner: a busy durable FIFO keeps one row."""
++    from agent.subagents.supervision import supervision_descriptor_owner_key, supervision_owner_key_from_event
++    owner = supervision_owner_key_from_event(evt)
++    if not owner:
++        return None
++
++    def coalesce(row):
++        descriptor = _descriptor(row.payload) or {}
++        return (_identity_producer(descriptor.get('identity')) == 'worker_supervision'
++                and supervision_descriptor_owner_key(descriptor) == owner)
++    return coalesce
++
++
++def supervision_row_is_stale(row, *, list_workers=None) -> bool:
++    """Whether an admitted row is a worker check-in whose captured workers are no longer live."""
++    if not isinstance(row, dict):
++        return False
++    payload = row.get('payload') or {}
++    descriptor = payload.get('local_automation_v1') or (payload.get('native_text_v1') or {}).get('automation')
++    if not isinstance(descriptor, dict):
++        return False
++    from agent.subagents.supervision import supervision_descriptor_live
++    return not supervision_descriptor_live(descriptor, list_workers=list_workers)
++
++
+ async def _admit_folded_completion(authority, adapter, event, evt, identity):
+     """A completion landing behind another completion still waiting at the FIFO tail joins it, so a
+     busy session runs ONE turn for every result that piled up instead of one turn each. The waiting
+@@ -378,7 +418,14 @@ def automation_notification_metadata(metadata):
+     category = metadata.get('notification_category', 'result')
+     if category not in ('result', 'diagnostic'):
+         raise AuthorityRefusal('invalid_params')
+-    return {'notification_category': category} if category == 'diagnostic' else {}
++    result = {'notification_category': category} if category == 'diagnostic' else {}
++    if 'worker_supervision_guard' in metadata:
++        from agent.subagents.supervision import clean_supervision_guard
++        guard = clean_supervision_guard(metadata.get('worker_supervision_guard'))
++        if guard is None:
++            raise AuthorityRefusal('invalid_params')
++        result['worker_supervision_guard'] = guard
++    return result
+ 
+ 
+ _DISPLAY_TEXT_LIMIT = 2000
+@@ -413,7 +460,8 @@ def automation_display_metadata(metadata):
+ _AUTOMATION_METADATA = frozenset({'gateway_session_key', 'gateway_session_id', 'automation_identities',
+     'turn_author', 'notification_origin', 'original_trigger_message_id', 'notification_category',
+     'display_kind', 'display_text', 'gateway_proven_session_id', 'gateway_completion_ids', 'heartbeat_tick',
+-    'completion_wakes_parent', 'completion_resumes_parent', 'requester_user_id', 'plugin_card'})
++    'completion_wakes_parent', 'completion_resumes_parent', 'requester_user_id', 'plugin_card',
++    'worker_supervision_guard'})
+ 
+ 
+ def admission_display(payload):
+@@ -534,6 +582,11 @@ def snapshot_automation(authority, adapter, event, identity):
+         raise AuthorityRefusal('invalid_params')
+     notification = (automation_notification_metadata(event.metadata) | automation_display_metadata(event.metadata)
+                     | _tick_metadata(event.metadata))
++    producer = _identity_producer(identity)
++    if producer == 'worker_supervision' and 'worker_supervision_guard' not in notification:
++        raise AuthorityRefusal('invalid_params')
++    if producer != 'worker_supervision' and 'worker_supervision_guard' in event.metadata:
++        raise AuthorityRefusal('invalid_params')
+     entry = _owner(runner, event, authority)
+     from gateway.session_detached import detached_route_of
+     if event.source.platform == Platform.LOCAL or detached_route_of(event.source):
+@@ -581,7 +634,8 @@ def snapshot_automation(authority, adapter, event, identity):
+ # process-registry ``producer_identity``, or a Kanban ``route_wake_identity``) names the turn's ``turn_origin()``.
+ _IDENTITY_ORIGINS = {'async_delegation': 'delegation_result', 'completion': 'process_notification',
+                      'watch_match': 'process_notification', 'watch_disabled': 'process_notification',
+-                     'heartbeat': 'process_notification', 'kanban-wake': 'kanban_wake'}
++                     'heartbeat': 'process_notification', 'kanban-wake': 'kanban_wake',
++                     'worker_supervision': 'process_notification'}
+ 
+ 
+ def _identity_origin(descriptor):
+diff --git a/hermes_cli/cli_process_notifications.py b/hermes_cli/cli_process_notifications.py
+index 074bd5d53b..319c5c859f 100644
+--- a/hermes_cli/cli_process_notifications.py
++++ b/hermes_cli/cli_process_notifications.py
+@@ -8,6 +8,11 @@ class CLIProcessNotificationsMixin:
+         current_key = str(getattr(self, "session_id", "") or "")
+         if not event_key or not current_key:
+             return False
++        if event.get("type") == "worker_supervision":
++            from agent.subagents.supervision import supervision_event_matches_profile
++            from hermes_constants import get_hermes_home, hermes_home_key
++            if not supervision_event_matches_profile(event, hermes_home_key(get_hermes_home())):
++                return False
+         if event_key == current_key:
+             return True
+         try:
+@@ -51,6 +56,10 @@ class CLIProcessNotificationsMixin:
+         for event, text in process_registry.drain_notifications(
+             session_key=getattr(self, "session_id", "") or "", owns_event=self._owns_process_notification,
+         ):
++            if event.get("type") == "worker_supervision":
++                from agent.subagents.supervision import validate_supervision_event
++                if not validate_supervision_event(event):
++                    continue  # stale/late check-in: terminal, never starts a turn
+             claim = claim_event_delivery(event, consumer)
+             if claim is None:
+                 continue
+diff --git a/hermes_cli/quiet_single_query.py b/hermes_cli/quiet_single_query.py
+index 375e2d4b2a..d16f980ff2 100644
+--- a/hermes_cli/quiet_single_query.py
++++ b/hermes_cli/quiet_single_query.py
+@@ -222,6 +222,12 @@ def continue_quiet_notify_completions(
+         for event, text in process_registry.drain_notifications(
+             session_key=key, owns_event=owns_event, include_delegations=include_delegations,
+         ):
++            if event.get("type") == "worker_supervision":
++                from agent.subagents.supervision import supervision_event_matches_profile, validate_supervision_event
++                from hermes_constants import get_hermes_home, hermes_home_key
++                if (not validate_supervision_event(event)
++                        or not supervision_event_matches_profile(event, hermes_home_key(get_hermes_home()))):
++                    continue  # stale/late or foreign-profile check-in
+             # Durable async_delegation events carry a delivery ledger: without the
+             # claim/complete handshake the row stays delivery_state='pending' and
+             # restore_undelivered_completions re-queues it on the next process start,
+diff --git a/tui_gateway/notification_park.py b/tui_gateway/notification_park.py
+index 60394578da..e85f526a08 100644
+--- a/tui_gateway/notification_park.py
++++ b/tui_gateway/notification_park.py
+@@ -98,15 +98,37 @@ def park(evt: dict) -> bool:
+     then disposes of the event exactly as it did before the park existed."""
+     if not _parkable(evt):
+         return False
++    worker_owner = ""
++    if evt.get("type") == "worker_supervision":
++        from agent.subagents.supervision import supervision_owner_key_from_event, validate_supervision_event
++        if not validate_supervision_event(evt):
++            return False  # stale/late check-in: never parked for a later resume
++        worker_owner = supervision_owner_key_from_event(evt)
++        if not worker_owner:
++            return False
+     from agent.subagents.background import completion_copy_id, mark_copy_held
+     now = time.monotonic()
++    admitted, displaced, replaced = False, [], None
+     with _lock:
+         expired = _expire_locked(now)
+-        admitted, displaced = _admit_locked(evt, _key(evt))
+-        if admitted:
+-            mark_copy_held(completion_copy_id(evt))
+-            _parked.append((now + RETENTION_SECONDS, evt))
++        if worker_owner:
++            from agent.subagents.supervision import supervision_owner_key_from_event
++            for index, (_deadline, held) in enumerate(_parked):
++                if (held.get("type") == "worker_supervision"
++                        and supervision_owner_key_from_event(held) == worker_owner):
++                    replaced = held
++                    _parked[index] = (now + RETENTION_SECONDS, evt)
++                    mark_copy_held(completion_copy_id(evt))
++                    admitted = True
++                    break
++        if not admitted:
++            admitted, displaced = _admit_locked(evt, _key(evt))
++            if admitted:
++                mark_copy_held(completion_copy_id(evt))
++                _parked.append((now + RETENTION_SECONDS, evt))
+     _release(expired)
++    if replaced is not None:
++        unhold([replaced])
+     for held in displaced:
+         logger.debug("Dropping parked %s notification to make room for a %s (key=%r)",
+                      held.get("type"), evt.get("type", "completion"), _key(held))
+diff --git a/tui_gateway/session_notifications.py b/tui_gateway/session_notifications.py
+index 7d3ea91221..e143ff8dce 100644
+--- a/tui_gateway/session_notifications.py
++++ b/tui_gateway/session_notifications.py
+@@ -14,6 +14,24 @@ _session_profile_runtime_scope: Any
+ logger: Any
+ 
+ 
++def _notif_session_profile_home(session: dict) -> str:
++    """The host profile this TUI/Desktop session belongs to (empty if launch home is unavailable)."""
++    home = str(session.get("profile_home") or "").strip()
++    if not home:
++        try:
++            home = str(_launch_home() or "").strip()
++        except Exception:
++            home = ""
++    return home
++
++
++def _notif_worker_supervision_live(evt: dict) -> bool:
++    if evt.get("type") != "worker_supervision":
++        return True
++    from agent.subagents.supervision import validate_supervision_event
++    return validate_supervision_event(evt)
++
++
+ def _notif_locked_sessions(fn, default):
+     """Run ``fn(_sessions)`` under ``_sessions_lock``; ``default`` on failure (poller must never crash)."""
+     try:
+@@ -101,6 +119,10 @@ def _session_owns_notification_event(sid: str, session: dict, evt: dict) -> bool
+     resolved matches) — the fail-closed gate for addressed notifications, without the orphan-adoption fallback."""
+     if session.get("_finalized"):
+         return False
++    if evt.get("type") == "worker_supervision":
++        from agent.subagents.supervision import supervision_event_matches_profile
++        if not supervision_event_matches_profile(evt, _notif_session_profile_home(session)):
++            return False
+     # A completion replayed at process start has no in-process owner. A matching
+     # persisted key alone can belong to a detached runtime whose old lease survived;
+     # requiring a current client prevents it from spending a full model turn unseen.
+@@ -119,7 +141,8 @@ def _session_owns_notification_event(sid: str, session: dict, evt: dict) -> bool
+ 
+ def _notification_event_requires_owner(evt: dict) -> bool:
+     """Whether ``evt`` must be positively claimed before TUI delivery."""
+-    return evt.get("type") == "async_delegation" or bool(evt.get("origin_ui_session_id") or evt.get("session_key"))
++    return (evt.get("type") in ("async_delegation", "worker_supervision")
++            or bool(evt.get("origin_ui_session_id") or evt.get("session_key")))
+ 
+ 
+ # Extra dedup fields per event type. Completions are terminal (one-shot per process session); watch events are not —
+@@ -656,6 +679,9 @@ def _notif_dispatch_event(sid: str, session: dict, evt: dict, text: str) -> None
+     """Run the claimed (running=True) agent turn for one notification event."""
+     from agent.subagents.background import claim_event_delivery, complete_event_delivery, release_event_delivery
+     from agent.completion_notices.rendering import WAKE_NOTICE_KINDS
++    if evt.get("type") == "worker_supervision" and not _notif_worker_supervision_live(evt):
++        _notif_release_claim(session, session.get("_notif_turn_claim"))
++        return
+     turn_claim = session.get("_notif_turn_claim")
+     try:
+         claim = claim_event_delivery(evt, "tui-poller")
+@@ -708,6 +734,8 @@ def _notif_handle_event(sid, session, evt, emitted, registry, fmt, deferred, com
+     ``_session_owns_notification_event`` (the post-turn safety net), so lineage resolves once."""
+     queue = registry.completion_queue
+     evt_type, is_delegation = evt.get("type", "completion"), evt.get("type") == "async_delegation"
++    if not _notif_worker_supervision_live(evt):
++        return True  # stale/late check-in: terminal, never parked, requeued, or delivered
+     from terminal_backends.hosted_scope import event_visible
+     if not event_visible(evt) or not owned and _notification_event_belongs_elsewhere(sid, session, evt):
+         if deferred is not None:
+@@ -854,7 +882,15 @@ def _notif_take_for_turn(sid: str, session: dict):
+         e.get("type") == "async_delegation")
+     try:
+         with _session_profile_runtime_scope(session), drained_for(registry, owns) as mine:
+-            events = [e for e in mine if should_surface_notification(e)]
++            def _surface(e):
++                if not should_surface_notification(e):
++                    return False
++                if e.get("type") == "worker_supervision":
++                    from agent.subagents.supervision import supervision_event_matches_profile
++                    return (_notif_worker_supervision_live(e)
++                            and supervision_event_matches_profile(e, _notif_session_profile_home(session)))
++                return True
++            events = [e for e in mine if _surface(e)]
+             deferred += [e for e in events if e.get("type", "completion") not in _TURN_BATCH_TYPES]
+             try:
+                 _notif_handle_ready(
+diff --git a/agent/subagents/supervision.py b/agent/subagents/supervision.py
+new file mode 100644
+index 0000000000..17a53b8f3b
+--- /dev/null
++++ b/agent/subagents/supervision.py
+@@ -0,0 +1,838 @@
++"""Host-local fifteen-minute worker supervision (SC7 successor seam).
++
++Reads the async-delegation registry's existing progress/stall fields (never a model
++poll, never transcript copying) and, while a session still has active children, emits
++one bounded check-in per 15 minutes onto the shared completion queue.  Routing copies
++the worker's owning-session fields, so only that session's normal notification drain
++receives it at a safe turn boundary (busy sessions keep it queued).  Completion, stop
++and timeout remove local state and invalidate one pending check-in; a missing progress
++signal is ``unknown``, never a proven stall.  The timer never restarts, steers or judges
++task drift; the parent does.
++
++Scope is a host-owned marker recorded when an admitted Orchestra backend dispatches a
++bound child: ``supervision_scope = {backend: "orchestra", profile_home, owner_sid}``.
++Only records carrying a valid marker are supervised, and owner identity is the full
++profile + owner-session pair, so two profiles that happen to share a friendly session
++id never share check-ins or routing.
++
++Restart note: supervision state is process-lifetime and in-memory (no timer database).
++A host restart loses live workers and therefore loses their scheduled check-ins; host
++recovery reports dead workers as terminal and no check-in is recreated for them.  A
++worker that is still alive across an actual daemon restart is not possible in this host
++(the async executor is an in-process daemon pool), so that remaining case is left to
++the host's normal completion/recovery reporting rather than a synthetic timer row.
++Remaining restart case: a check-in already queued in memory is lost when the process
++exits before its drain delivers it; on restart the owner is not re-armed for that dead
++worker and the chat sees only the host's terminal completion/recovery status.
++
++Display policy: ``background_process_notifications: off`` intentionally suppresses
++worker check-ins as well (the wake kind is not ``opt_in``): a person who turned off
++background-process chatter keeps the owning chat quiet, while ``/agents`` and the
++read-only ``supervision_status`` seam still show live worker health on demand.
++"""
++from __future__ import annotations
++
++import hashlib
++import json
++import logging
++import threading
++import time
++from typing import Any, Callable, Iterable, Optional
++
++logger = logging.getLogger(__name__)
++
++SUPERVISION_INTERVAL_SECONDS = 900.0
++PROGRESS_TOLERANCE_SECONDS = 1.0
++MAX_WORKERS_PER_CHECK_IN = 12
++MAX_GOAL_CHARS = 120
++MAX_NOTICE_CHARS = 2400
++ORCHESTRA_BACKEND = "orchestra"
++
++# Host async-delegation statuses. ``stalling`` is the host stall detector's own state.
++_ACTIVE_STATUSES = frozenset({"running", "stalling"})
++_FAILED_TERMINAL = frozenset({"failed", "error", "timeout"})
++_COMPLETED_TERMINAL = frozenset({"completed", "success"})
++_STOPPED_TERMINAL = frozenset({"interrupted", "stopped", "cancelled", "canceled", "expired"})
++_STALL_TERMINAL = frozenset({"stalled"})
++_STALL_KEYS = ("stalled_after_quiet_seconds", "stall_threshold_seconds", "stall_phase", "stall_in_tool")
++_ROUTING_FIELDS = ("session_key", "parent_session_id", "origin_ui_session_id", "origin_session_id",
++                   "scope_id", "user_id", "user_name", "profile_home")
++
++
++def _clean_scope(scope: Any) -> Optional[dict[str, str]]:
++    """A complete, host-owned Orchestra scope; anything partial or foreign is ignored."""
++    if type(scope) is not dict:
++        return None
++    backend, profile_home, owner_sid = (scope.get("backend"), scope.get("profile_home"), scope.get("owner_sid"))
++    if (backend != ORCHESTRA_BACKEND
++            or type(profile_home) is not str or not profile_home.strip()
++            or type(owner_sid) is not str or not owner_sid.strip()):
++        return None
++    return {"backend": ORCHESTRA_BACKEND, "profile_home": profile_home.strip(), "owner_sid": owner_sid.strip()}
++
++
++def _owner_key_from_scope(scope: Optional[dict[str, str]]) -> str:
++    if scope is None:
++        return ""
++    return json.dumps([scope["backend"], scope["profile_home"], scope["owner_sid"]],
++                      ensure_ascii=False, separators=(",", ":"))
++
++
++def _owner_key(record: dict[str, Any]) -> str:
++    """Composite owner ref: only an Orchestra-bound record with profile + trusted owner SID."""
++    scope = _clean_scope(record.get("supervision_scope"))
++    if scope is None:
++        return ""
++    record_home = str(record.get("profile_home") or "").strip()
++    if record_home and not _same_profile(record_home, scope["profile_home"]):
++        return ""
++    return _owner_key_from_scope(scope)
++
++
++def _profile_key(value: Any) -> str:
++    text = str(value or "").strip()
++    if not text:
++        return ""
++    try:
++        from hermes_constants import hermes_home_key
++        return hermes_home_key(text)
++    except Exception:
++        return text
++
++
++def _same_profile(left: Any, right: Any) -> bool:
++    if not left or not right:
++        return False
++    return str(left).strip() == str(right).strip() or _profile_key(left) == _profile_key(right)
++
++
++def _clean_captured_ids(value: Any) -> list[str]:
++    if type(value) is not list or not value:
++        return []
++    ids: list[str] = []
++    for item in value:
++        if type(item) is not str or not item.strip():
++            return []
++        ids.append(item.strip())
++    return sorted(set(ids))
++
++
++def clean_supervision_guard(guard: Any) -> Optional[dict[str, Any]]:
++    """Validate the durable check-in guard: exact host owner + non-empty captured worker ids."""
++    if type(guard) is not dict:
++        return None
++    scope = _clean_scope({"backend": guard.get("backend"), "profile_home": guard.get("profile_home"),
++                          "owner_sid": guard.get("owner_sid")})
++    if scope is None:
++        return None
++    captured = _clean_captured_ids(guard.get("captured_worker_ids"))
++    if not captured:
++        return None
++    return {**scope, "captured_worker_ids": captured}
++
++
++def supervision_guard_from_event(evt: Any) -> Optional[dict[str, Any]]:
++    """The clean check-in guard on a process event or restored event metadata, else None."""
++    if not isinstance(evt, dict):
++        return None
++    guard = evt.get("worker_supervision_guard")
++    if guard is None and isinstance(evt.get("metadata"), dict):
++        guard = evt["metadata"].get("worker_supervision_guard")
++    if guard is None:
++        guard = {"backend": evt.get("backend"), "profile_home": evt.get("profile_home"),
++                 "owner_sid": evt.get("owner_sid") or evt.get("session_id"),
++                 "captured_worker_ids": evt.get("captured_worker_ids")}
++    clean = clean_supervision_guard(guard)
++    if clean is None:
++        return None
++    for key in ("backend", "profile_home", "owner_sid"):
++        value = evt.get(key)
++        if value not in (None, "") and str(value).strip() != clean[key]:
++            return None
++    owner = _owner_key_from_scope(clean)
++    if evt.get("owner_key") not in (None, "") and str(evt.get("owner_key")) != owner:
++        return None
++    return clean
++
++
++def supervision_owner_key_from_event(evt: Any) -> str:
++    if type(evt) is not dict or evt.get("type") != "worker_supervision":
++        return ""
++    guard = supervision_guard_from_event(evt)
++    return _owner_key_from_scope(guard) if guard is not None else ""
++
++
++def supervision_event_matches_profile(evt: Any, profile_home: Any) -> bool:
++    """Whether a check-in event (or any non-check-in event) belongs to *profile_home*."""
++    if not isinstance(evt, dict) or evt.get("type") != "worker_supervision":
++        return True
++    guard = supervision_guard_from_event(evt)
++    return bool(guard is not None and _same_profile(guard["profile_home"], profile_home))
++
++
++def validate_supervision_guard(guard: Any, *,
++                               list_workers: Optional[Callable[[], list[dict[str, Any]]]] = None) -> bool:
++    """Exact host owner AND at least one captured worker still active (newer siblings do not count)."""
++    clean = clean_supervision_guard(guard)
++    if clean is None:
++        return False
++    owner = _owner_key_from_scope(clean)
++    captured = set(clean["captured_worker_ids"])
++    try:
++        records = (list_workers or _default_list_workers)() or []
++    except Exception:
++        return False
++    for record in records:
++        if not isinstance(record, dict) or _owner_key(record) != owner:
++            continue
++        if str(record.get("status") or "").strip().lower() not in _ACTIVE_STATUSES:
++            continue
++        if str(record.get("delegation_id") or "") in captured:
++            return True
++    return False
++
++
++def supervision_descriptor_live(descriptor: Any, *,
++                                list_workers: Optional[Callable[[], list[dict[str, Any]]]] = None) -> bool:
++    """Whether an admitted automation descriptor is not a stale worker check-in."""
++    if not isinstance(descriptor, dict):
++        return True
++    identity = descriptor.get("identity")
++    producer = None
++    try:
++        parts = json.loads(identity) if isinstance(identity, str) else None
++        if isinstance(parts, list) and parts and isinstance(parts[0], str):
++            producer = parts[0]
++    except (TypeError, ValueError):
++        producer = None
++    if producer != "worker_supervision":
++        return "worker_supervision_guard" not in descriptor
++    return validate_supervision_guard(descriptor.get("worker_supervision_guard"), list_workers=list_workers)
++
++
++def supervision_descriptor_owner_key(descriptor: Any) -> str:
++    if not isinstance(descriptor, dict):
++        return ""
++    guard = clean_supervision_guard(descriptor.get("worker_supervision_guard"))
++    return _owner_key_from_scope(guard) if guard is not None else ""
++
++
++def _routing(records: Iterable[dict[str, Any]], scope: Optional[dict[str, str]] = None) -> dict[str, Any]:
++    routing: dict[str, Any] = {}
++    for record in records:
++        for key in _ROUTING_FIELDS:
++            if key not in routing and record.get(key):
++                routing[key] = record[key]
++    if scope is not None:
++        # The host-owned profile wins over anything copied from a foreign-shaped record.
++        routing["profile_home"] = scope["profile_home"]
++    return routing
++
++
++def _number(value: Any) -> Optional[float]:
++    if value is None or isinstance(value, bool):
++        return None
++    try:
++        result = float(value)
++    except (TypeError, ValueError):
++        return None
++    return result if result >= 0 else None
++
++
++def _facts(record: dict[str, Any], now: float) -> tuple[Optional[tuple], dict[str, Any]]:
++    """Progress fingerprint from host progress fields plus bounded facts for the notice.
++
++    The marker carries the observed age and observation time instead of deriving a
++    wall-clock timestamp from a rounded age (``now - age`` changes with the clock's
++    fractional phase even when the worker made no progress).  Classification compares
++    the age against ``previous_age + elapsed`` with an explicit tolerance.
++    """
++    age = _number(record.get("seconds_since_progress"))
++    current_tool = None
++    api_calls = None
++    activity = record.get("children_activity")
++    if isinstance(activity, list) and activity:
++        entries = [entry for entry in activity if isinstance(entry, dict)]
++        if entries:
++            first = entries[0]
++            current_tool = first.get("current_tool") or None
++            calls = [entry.get("api_calls") for entry in entries if isinstance(entry.get("api_calls"), (int, float))]
++            if calls:
++                api_calls = int(sum(calls))
++            ages = [a for a in (_number(entry.get("seconds_since_activity")) for entry in entries) if a is not None]
++            if ages:
++                newest = min(ages)
++                age = newest if age is None else min(age, newest)
++    if age is not None or current_tool is not None or api_calls is not None:
++        marker: Optional[tuple] = ("observe", current_tool, api_calls,
++                                   round(age, 1) if age is not None else None, round(now, 3))
++    else:
++        marker = None
++    facts = {
++        "progress_age_seconds": round(age, 1) if age is not None else None,
++        "in_tool": bool(record.get("in_tool")),
++        "current_tool": current_tool,
++        "api_calls": api_calls,
++    }
++    return marker, facts
++
++
++def _progress_advanced(previous: Optional[tuple], current: Optional[tuple],
++                       tolerance: float = PROGRESS_TOLERANCE_SECONDS) -> bool:
++    """True only on a host progress advance, never on clock/rounding phase jitter."""
++    if not previous or not current:
++        return False
++    try:
++        _, prev_tool, prev_calls, prev_age, prev_at = previous
++        _, tool, calls, age, at = current
++    except (TypeError, ValueError):
++        return False
++    if prev_calls is not None and calls is not None and calls > prev_calls:
++        return True
++    if prev_tool != tool and (prev_tool is not None or tool is not None):
++        return True
++    if prev_age is not None and age is not None and isinstance(prev_at, (int, float)) and isinstance(at, (int, float)):
++        if at > prev_at:
++            if age < prev_age + (at - prev_at) - tolerance:
++                return True
++        elif at == prev_at:
++            if age < prev_age - tolerance:
++                return True
++    return False
++
++
++def _clip_goal(goal: Any) -> str:
++    text = " ".join(str(goal or "").split())
++    return text[: MAX_GOAL_CHARS - 3] + "..." if len(text) > MAX_GOAL_CHARS else text
++
++
++def _terminal_health(status: str) -> str:
++    if status in _FAILED_TERMINAL:
++        return "failed"
++    if status in _COMPLETED_TERMINAL:
++        return "completed"
++    if status in _STOPPED_TERMINAL:
++        return "stopped"
++    if status in _STALL_TERMINAL:
++        return "stalled"
++    return "unknown"
++
++
++def classify_worker(record: dict[str, Any], *, now: float, previous_marker: Optional[tuple],
++                    interval: float = SUPERVISION_INTERVAL_SECONDS,
++                    tolerance: float = PROGRESS_TOLERANCE_SECONDS) -> tuple[str, Optional[tuple], dict[str, Any]]:
++    """``(health, marker, facts)`` from host progress/stall state, never a drift verdict."""
++    status = str(record.get("status") or "").strip().lower()
++    marker, facts = _facts(record, now)
++    if status not in _ACTIVE_STATUSES:
++        return _terminal_health(status), marker, facts
++    stalled = status == "stalling" or record.get("stalled_after_quiet_seconds") is not None
++    if stalled:
++        return "stalled", marker, facts
++    if marker is None:
++        return "unknown", None, facts
++    if previous_marker is None:
++        age = facts["progress_age_seconds"]
++        if age is not None and age >= interval:
++            return "silent", marker, facts
++        return "moving", marker, facts
++    if _progress_advanced(previous_marker, marker, tolerance=tolerance):
++        return "moving", marker, facts
++    age = facts["progress_age_seconds"]
++    previous_at = previous_marker[-1] if previous_marker else None
++    if (age is not None and age < interval and isinstance(previous_at, (int, float))
++            and abs(now - previous_at) <= tolerance):
++        return "moving", marker, facts
++    return "silent", marker, facts
++
++
++def _worker_row(record: dict[str, Any], health: str, facts: dict[str, Any]) -> dict[str, Any]:
++    row: dict[str, Any] = {
++        "delegation_id": str(record.get("delegation_id") or ""),
++        "goal": _clip_goal(record.get("goal")),
++        "health": health,
++        "status": str(record.get("status") or ""),
++        "stalled": health == "stalled",
++        "progress_age_seconds": facts["progress_age_seconds"],
++        "in_tool": facts["in_tool"],
++    }
++    if facts["current_tool"]:
++        row["current_tool"] = facts["current_tool"]
++    if facts["api_calls"] is not None:
++        row["api_calls"] = facts["api_calls"]
++    for key in _STALL_KEYS:
++        if record.get(key) is not None:
++            row[key] = record[key]
++    return row
++
++
++def _row_line(row: dict[str, Any]) -> str:
++    parts = [f"- {row.get('delegation_id') or '?'}: {row.get('health')} (status {row.get('status') or '?'})"]
++    if row.get("goal"):
++        parts.append(f'· task "{row["goal"]}"')
++    age = row.get("progress_age_seconds")
++    if age is None:
++        parts.append("· progress signal unavailable — unknown, not stalled")
++    else:
++        parts.append(f"· last progress {age:.0f}s ago")
++    if row.get("current_tool"):
++        parts.append(f"· tool `{row['current_tool']}`")
++    if row.get("api_calls") is not None:
++        parts.append(f"· {row['api_calls']} API calls")
++    if row.get("in_tool"):
++        parts.append("· in tool")
++    if row.get("health") == "stalled":
++        quiet = row.get("stalled_after_quiet_seconds")
++        parts.append(f"· host stall detector tripped{f' after {quiet:.0f}s quiet' if isinstance(quiet, (int, float)) else ''}")
++    elif row.get("health") == "silent":
++        parts.append("· no progress advance since last check (not classified as stalled by the host)")
++    elif row.get("health") == "unknown":
++        parts.append("· unknown, not stalled")
++    return " ".join(parts)
++
++
++def render_supervision_notice(evt: dict[str, Any]) -> str:
++    """Bounded model/user-facing check-in; parent decides drift and any action."""
++    rows = evt.get("workers") or []
++    total = int(evt.get("worker_count") or len(rows))
++    minutes = max(1, int(float(evt.get("interval_seconds") or SUPERVISION_INTERVAL_SECONDS) // 60))
++    lines = [f"[WORKER CHECK-IN — {total} worker(s), every {minutes} min]"]
++    for row in rows:
++        if isinstance(row, dict):
++            lines.append(_row_line(row))
++    truncated = total - len(rows)
++    if truncated > 0 or evt.get("truncated"):
++        lines.append(f"- ... {truncated if truncated > 0 else total - len(rows)} more worker(s) not shown")
++    lines.append(
++        "This is a host status check-in at a safe turn boundary. Compare each worker's reported "
++        "progress with its brief and decide whether to steer, stop, narrow, or leave it running; "
++        "the parent judges task drift and the timer does not, so nothing was restarted, steered, "
++        "or changed."
++    )
++    text = "\n".join(lines)
++    if len(text) > MAX_NOTICE_CHARS:
++        text = text[: MAX_NOTICE_CHARS - 3] + "..."
++    return text
++
++
++def supervision_display_text(evt: dict[str, Any]) -> str:
++    rows = [row for row in (evt.get("workers") or []) if isinstance(row, dict)]
++    counts: dict[str, int] = {}
++    for row in rows:
++        health = str(row.get("health") or "unknown")
++        counts[health] = counts.get(health, 0) + 1
++    summary = ", ".join(f"{count} {health}" for health, count in counts.items())
++    return f"Worker check-in: {len(rows)} active" + (f" ({summary})" if summary else "")
++
++
++class WorkerSupervisor:
++    """One host-local 15-minute supervisor over Orchestra-admitted async-delegation records."""
++
++    def __init__(
++        self,
++        *,
++        clock: Callable[[], float] = time.time,
++        list_workers: Optional[Callable[[], list[dict[str, Any]]]] = None,
++        enqueue: Optional[Callable[[dict[str, Any]], None]] = None,
++        interval: float = SUPERVISION_INTERVAL_SECONDS,
++        pending_probe: Optional[Callable[[dict[str, Any]], bool]] = None,
++    ) -> None:
++        self._clock = clock
++        self._list_workers = list_workers or _default_list_workers
++        self._enqueue = enqueue or _default_enqueue
++        self._interval = float(interval)
++        self._pending_probe = pending_probe or _default_event_pending
++        self._lock = threading.Lock()
++        self._owners: dict[str, dict[str, Any]] = {}
++
++    def _snapshot(self) -> list[dict[str, Any]]:
++        try:
++            records = self._list_workers() or []
++        except Exception as exc:
++            logger.debug("Worker supervision could not read progress records: %s", exc)
++            return []
++        return [record for record in records if isinstance(record, dict)]
++
++    @staticmethod
++    def _group(records: Iterable[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
++        groups: dict[str, list[dict[str, Any]]] = {}
++        for record in records:
++            owner = _owner_key(record)
++            if owner:
++                groups.setdefault(owner, []).append(record)
++        return groups
++
++    @staticmethod
++    def _scope(records: list[dict[str, Any]]) -> Optional[dict[str, str]]:
++        for record in records:
++            scope = _clean_scope(record.get("supervision_scope"))
++            if scope is not None:
++                return scope
++        return None
++
++    def _invalidate_state_locked(self, state: Optional[dict[str, Any]]) -> None:
++        if not state:
++            return
++        pending = state.get("pending_event")
++        if isinstance(pending, dict):
++            pending["_supervision_invalidated"] = True
++            pending["_watch_next_retry_at"] = None
++
++    def tick(self, now: Optional[float] = None) -> list[dict[str, Any]]:
++        """Check every tracked owner whose 15-minute boundary is due; return newly queued check-ins."""
++        at = float(self._clock() if now is None else now)
++        records = self._snapshot()
++        groups = self._group(records)
++        emitted: list[dict[str, Any]] = []
++        with self._lock:
++            for owner in list(self._owners):
++                if owner not in groups:
++                    self._invalidate_state_locked(self._owners.pop(owner, None))
++            for owner, owned in groups.items():
++                active = [r for r in owned if str(r.get("status") or "").strip().lower() in _ACTIVE_STATUSES]
++                if not active:
++                    self._invalidate_state_locked(self._owners.pop(owner, None))
++                    continue
++                scope = self._scope(owned)
++                if scope is None:
++                    self._invalidate_state_locked(self._owners.pop(owner, None))
++                    continue
++                state = self._owners.get(owner)
++                if state is None:
++                    dispatched = [_number(r.get("dispatched_at")) for r in active]
++                    dispatched = [d for d in dispatched if d is not None]
++                    base = min(dispatched) if dispatched else at
++                    state = {
++                        # Deterministic: due relative to dispatch when observed promptly,
++                        # otherwise one interval after first observation (never an instant burst).
++                        "next_check_at": max(at, base) + self._interval,
++                        "last_check_at": None,
++                        "routing": _routing(owned, scope),
++                        "scope": scope,
++                        "markers": {},
++                        "reported_terminal": set(),
++                        "pending_event": None,
++                    }
++                    for record in active:
++                        marker, _facts_now = _facts(record, at)
++                        if marker is not None:
++                            state["markers"][str(record.get("delegation_id") or "")] = marker
++                    self._owners[owner] = state
++                    continue
++                if at < state["next_check_at"]:
++                    continue
++                pending = state.get("pending_event")
++                pending_live = isinstance(pending, dict) and bool(self._pending_probe(pending))
++                if pending_live:
++                    # Busy owner: keep ONE queued check-in and refresh it in place (no pile-up).
++                    event = self._build_event(owner, state, active, owned, at,
++                                              event_id=str(pending.get("event_id") or "") or None,
++                                              scope=state["scope"] or scope)
++                    pending.clear()
++                    pending.update(event)
++                    event = pending
++                else:
++                    event = self._build_event(owner, state, active, owned, at,
++                                              scope=state["scope"] or scope)
++                    state["pending_event"] = event
++                    emitted.append(event)
++                state["last_check_at"] = at
++                state["next_check_at"] = at + self._interval
++                state["routing"] = _routing(owned, state["scope"] or scope)
++                active_ids = {str(r.get("delegation_id") or "") for r in active}
++                state["markers"] = {k: v for k, v in state["markers"].items() if k in active_ids}
++                for record in active:
++                    marker, _facts_now = _facts(record, at)
++                    if marker is not None:
++                        state["markers"][str(record.get("delegation_id") or "")] = marker
++        for event in emitted:
++            try:
++                self._enqueue(event)
++            except Exception as exc:
++                logger.warning("Worker supervision check-in could not be queued: %s", exc)
++        return emitted
++
++    def _build_event(
++        self, owner: str, state: dict[str, Any], active: list[dict[str, Any]],
++        owned: list[dict[str, Any]], at: float, *, event_id: Optional[str] = None,
++        scope: Optional[dict[str, str]] = None,
++    ) -> dict[str, Any]:
++        rows: list[dict[str, Any]] = []
++        active_ids = set()
++        for record in active:
++            delegation_id = str(record.get("delegation_id") or "")
++            active_ids.add(delegation_id)
++            health, _marker, facts = classify_worker(
++                record, now=at, previous_marker=state["markers"].get(delegation_id),
++                interval=self._interval)
++            rows.append(_worker_row(record, health, facts))
++        reported = state["reported_terminal"]
++        terminal_rows: list[tuple[str, dict[str, Any]]] = []
++        for record in owned:
++            delegation_id = str(record.get("delegation_id") or "")
++            if delegation_id in active_ids or delegation_id in reported:
++                continue
++            status = str(record.get("status") or "").strip().lower()
++            if status in _ACTIVE_STATUSES:
++                continue
++            health, _marker, facts = classify_worker(record, now=at, previous_marker=None, interval=self._interval)
++            terminal_rows.append((delegation_id, _worker_row(record, health, facts)))
++        total = len(rows) + len(terminal_rows)
++        kept = rows[:MAX_WORKERS_PER_CHECK_IN]
++        room = MAX_WORKERS_PER_CHECK_IN - len(kept)
++        for delegation_id, row in terminal_rows[:max(0, room)]:
++            kept.append(row)
++            reported.add(delegation_id)
++        check_at = round(at, 3)
++        if event_id is None:
++            digest = hashlib.sha256(f"{owner}:{check_at}".encode("utf-8")).hexdigest()[:16]
++            event_id = f"supervision:{digest}"
++        resolved_scope = scope or state.get("scope") or {}
++        owner_sid = str((resolved_scope or {}).get("owner_sid") or (state.get("routing") or {}).get("parent_session_id") or "")
++        captured_ids = sorted({str(record.get("delegation_id") or "") for record in active} - {""})
++        guard = clean_supervision_guard({
++            "backend": (resolved_scope or {}).get("backend"), "profile_home": (resolved_scope or {}).get("profile_home"),
++            "owner_sid": owner_sid, "captured_worker_ids": captured_ids,
++        })
++        event: dict[str, Any] = {
++            "type": "worker_supervision",
++            "event_id": event_id,
++            "session_id": owner_sid,
++            "owner_sid": owner_sid,
++            "backend": ORCHESTRA_BACKEND,
++            "check_at": check_at,
++            "interval_seconds": self._interval,
++            "worker_count": total,
++            "truncated": total > len(kept),
++            "workers": kept,
++            "owner_key": owner,
++            "captured_worker_ids": captured_ids,
++            **state["routing"],
++        }
++        if guard is not None:
++            event["worker_supervision_guard"] = guard
++        return event
++
++    def status(self, *, session_key: str = "", parent_session_id: str = "",
++               origin_ui_session_id: str = "", session_id: str = "",
++               profile_home: str = "", owner_sid: str = "", owner_key: str = "") -> dict[str, Any]:
++        """Public read-only seam for ``/agents`` and Orchestra's worker status.
++
++        Matching is host-profile scoped: an SID shared by two profiles is ambiguous unless the
++        caller names the profile (or exact owner); ambiguous queries return no owner rather
++        than leaking the other profile's workers.
++        """
++        at = float(self._clock())
++        wanted = {value for value in (session_key, parent_session_id, origin_ui_session_id, session_id) if value}
++        snapshot = self._snapshot()
++        groups = self._group(snapshot)
++        matched: list[tuple[str, dict[str, Any], dict[str, Any], dict[str, Any]]] = []
++        with self._lock:
++            for owner, state in self._owners.items():
++                scope = state.get("scope") or {}
++                if owner_key and owner != owner_key:
++                    continue
++                if owner_sid and str(scope.get("owner_sid") or "") != owner_sid:
++                    continue
++                if profile_home and not _same_profile(scope.get("profile_home"), profile_home):
++                    continue
++                routing = state.get("routing") or {}
++                identities = {owner, str(scope.get("owner_sid") or ""), *(str(v) for v in routing.values() if v)}
++                if wanted and not (wanted & identities):
++                    continue
++                matched.append((owner, state, scope, routing))
++            if wanted and len(matched) > 1 and not owner_key:
++                matched = []
++        owners: list[dict[str, Any]] = []
++        with self._lock:
++            for owner, state, scope, routing in matched:
++                existing = self._owners.get(owner)
++                if existing is None:
++                    continue
++                rows: list[dict[str, Any]] = []
++                for record in groups.get(owner, []):
++                    delegation_id = str(record.get("delegation_id") or "")
++                    health, _marker, facts = classify_worker(
++                        record, now=at, previous_marker=existing["markers"].get(delegation_id),
++                        interval=self._interval)
++                    rows.append(_worker_row(record, health, facts))
++                owners.append({
++                    "owner_key": owner,
++                    "scope": dict(scope),
++                    "routing": dict(routing),
++                    "last_check_at": state.get("last_check_at"),
++                    "next_check_at": state.get("next_check_at"),
++                    "interval_seconds": self._interval,
++                    "workers": rows[:MAX_WORKERS_PER_CHECK_IN],
++                })
++        return {"interval_seconds": self._interval, "owners": owners}
++
++    def invalidate(self, owner: str) -> bool:
++        """Drop local supervision for one owner and mark its pending check-in invalid."""
++        with self._lock:
++            state = self._owners.pop(str(owner), None)
++            self._invalidate_state_locked(state)
++            return state is not None
++
++    def invalidate_scope(self, scope: Any) -> bool:
++        """Invalidate by host-owned dispatch scope (stop/timeout/last-child boundary)."""
++        return self.invalidate(_owner_key_from_scope(_clean_scope(scope)))
++
++    def note_terminal(self, scope: Any) -> bool:
++        """After a worker becomes terminal, invalidate only when no sibling is still active."""
++        clean = _clean_scope(scope)
++        if clean is None:
++            return False
++        owner = _owner_key_from_scope(clean)
++        groups = self._group(self._snapshot())
++        if any(str(r.get("status") or "").strip().lower() in _ACTIVE_STATUSES
++               for r in groups.get(owner, [])):
++            return False
++        return self.invalidate(owner)
++
++    def cancel(self, owner: str) -> bool:
++        """Drop local supervision for one owner (stop/cancel boundary); no event is emitted."""
++        return self.invalidate(owner)
++
++    def clear(self) -> None:
++        with self._lock:
++            self._owners.clear()
++
++    def seconds_until_next_check(self) -> Optional[float]:
++        with self._lock:
++            if not self._owners:
++                return None
++            due = min(state["next_check_at"] for state in self._owners.values())
++        return max(0.0, due - self._clock())
++
++
++# ── Host defaults ───────────────────────────────────────────────────────────
++def _default_list_workers() -> list[dict[str, Any]]:
++    from agent.subagents.background import list_async_delegations
++    return list_async_delegations()
++
++
++def _default_enqueue(evt: dict[str, Any]) -> None:
++    from terminal_backends.process_registry import process_registry
++    process_registry.completion_queue.put(evt)
++
++
++def _default_event_pending(evt: dict[str, Any]) -> bool:
++    """Whether the same event object is still queued or parked for its owner."""
++    try:
++        from terminal_backends.process_registry import process_registry
++        queue = process_registry.completion_queue
++        with queue.mutex:
++            if any(item is evt for item in queue.queue):
++                return True
++    except Exception:
++        pass
++    try:
++        from tui_gateway import notification_park
++        return any(item is evt for item in notification_park.parked())
++    except Exception:
++        return False
++
++
++_default_supervisor = WorkerSupervisor()
++_thread_lock = threading.Lock()
++_thread: Optional[threading.Thread] = None
++_thread_stop = threading.Event()
++_wake_event = threading.Event()
++_wake_pending = False
++
++
++def _supervision_loop() -> None:
++    global _thread, _wake_pending
++    while not _thread_stop.is_set():
++        with _thread_lock:
++            _wake_pending = False
++            _wake_event.clear()
++        try:
++            _default_supervisor.tick()
++        except Exception:
++            logger.debug("Worker supervision tick failed", exc_info=True)
++        delay = _default_supervisor.seconds_until_next_check()
++        if delay is None:
++            with _thread_lock:
++                if _wake_pending:
++                    continue
++                if _thread is threading.current_thread():
++                    _thread = None
++                return
++        _wake_event.wait(delay)
++        if _thread_stop.is_set():
++            return
++
++
++def ensure_supervision_started() -> None:
++    """Start the host-local ticking supervisor (idempotent; wakes a sleeping thread)."""
++    global _thread, _wake_pending
++    with _thread_lock:
++        if _thread is not None and _thread.is_alive():
++            _wake_pending = True
++            _wake_event.set()
++            return
++        _thread_stop.clear()
++        _wake_pending = False
++        _wake_event.clear()
++        _thread = threading.Thread(target=_supervision_loop, name="worker-supervision", daemon=True)
++        _thread.start()
++
++
++def stop_supervision() -> None:
++    """Stop the host-local thread and clear tracked state (shutdown/test cleanup)."""
++    global _thread, _wake_pending
++    _thread_stop.set()
++    _wake_event.set()
++    with _thread_lock:
++        thread, _thread = _thread, None
++        _wake_pending = False
++    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
++        thread.join(timeout=1.0)
++    _default_supervisor.clear()
++
++
++def supervise_tick(now: Optional[float] = None) -> list[dict[str, Any]]:
++    """Run one default-supervisor check (deterministic hook for tests/diagnostics)."""
++    return _default_supervisor.tick(now)
++
++
++def supervision_status(**lookup: str) -> dict[str, Any]:
++    """Public status seam: last/next scheduled check and current worker health."""
++    return _default_supervisor.status(**lookup)
++
++
++def clear_supervision() -> None:
++    """Clear the default supervisor's local state without stopping its thread."""
++    _default_supervisor.clear()
++
++
++def invalidate_supervision_scope(scope: Any) -> bool:
++    """Host hook: stop/timeout invalidates any queued check-in for that dispatch scope."""
++    return _default_supervisor.invalidate_scope(scope)
++
++
++def note_supervision_terminal(scope: Any) -> bool:
++    """Host hook: last-child finalization invalidates the owner's queued check-in."""
++    return _default_supervisor.note_terminal(scope)
++
++
++def validate_supervision_event(evt: dict[str, Any], *,
++                               list_workers: Optional[Callable[[], list[dict[str, Any]]]] = None,
++                               profile_home: Optional[str] = None) -> bool:
++    """Delivery guard: an invalidated, foreign-profile, or orphaned check-in is not injected.
++
++    Requires the exact host owner (backend + profile + owner SID) and at least one still-active
++    worker captured when the check-in was built; a newer sibling alone never validates it.
++    """
++    if type(evt) is not dict or evt.get("type") != "worker_supervision":
++        return True
++    if evt.get("_supervision_invalidated"):
++        return False
++    guard = supervision_guard_from_event(evt)
++    if guard is None:
++        return False
++    if profile_home is not None and not _same_profile(guard["profile_home"], profile_home):
++        return False
++    return validate_supervision_guard(guard, list_workers=list_workers)
+diff --git a/tests/agent/subagents/test_worker_supervision.py b/tests/agent/subagents/test_worker_supervision.py
+new file mode 100644
+index 0000000000..57d74949ae
+--- /dev/null
++++ b/tests/agent/subagents/test_worker_supervision.py
+@@ -0,0 +1,543 @@
++"""Host-local fifteen-minute worker supervision (SC7).
++
++Fake clock over the real progress/stall record shape, the real owning-session queue
++routing seam, and no auto restart/steer/verdict from the timer.
++"""
++from __future__ import annotations
++
++from contextlib import contextmanager
++from threading import Event
++from unittest.mock import patch
++
++import pytest
++
++from agent.completion_notices.rendering import WAKE_NOTICE_KINDS, format_process_notification, should_surface_notification
++from agent.subagents import supervision
++from terminal_backends.process_registry import process_registry
++
++OWNER_A = {"session_key": "sess-a", "parent_session_id": "parent-a", "origin_ui_session_id": "ui-a"}
++OWNER_B = {"session_key": "sess-b", "parent_session_id": "parent-b", "origin_ui_session_id": "ui-b"}
++SCOPE_A = {"backend": "orchestra", "owner_sid": "parent-a", "profile_home": "profile-a"}
++SCOPE_B = {"backend": "orchestra", "owner_sid": "parent-b", "profile_home": "profile-b"}
++INTERVAL = 900.0
++
++
++class _Clock:
++    def __init__(self, now=0.0):
++        self.now = float(now)
++
++    def __call__(self):
++        return self.now
++
++    def advance(self, seconds):
++        self.now += float(seconds)
++        return self.now
++
++
++def _record(delegation_id="d-1", *, owner=None, status="running", progress=0.0, scope=None, **extra):
++    """One record shaped like ``list_async_delegations()`` output."""
++    owner = owner if owner is not None else OWNER_A
++    if scope is None:
++        scope = SCOPE_B if owner is OWNER_B else SCOPE_A
++    elif scope is False:
++        scope = None
++    rec = {
++        "delegation_id": delegation_id,
++        "goal": extra.pop("goal", f"task {delegation_id}"),
++        "status": status,
++        "dispatched_at": extra.pop("dispatched_at", 0.0),
++        "model": "fixture-model",
++        **owner,
++        **({"supervision_scope": scope, "profile_home": scope.get("profile_home", "profile-a")}
++           if scope is not None else {}),
++    }
++    if progress is not None:
++        rec["seconds_since_progress"] = extra.pop("seconds_since_progress", float(progress))
++    extra.pop("seconds_since_progress", None)
++    rec.update(extra)
++    return rec
++
++
++@contextmanager
++def _clean_queue():
++    while not process_registry.completion_queue.empty():
++        process_registry.completion_queue.get_nowait()
++    yield
++    while not process_registry.completion_queue.empty():
++        process_registry.completion_queue.get_nowait()
++
++
++def _drain_queue():
++    out = []
++    while not process_registry.completion_queue.empty():
++        out.append(process_registry.completion_queue.get_nowait())
++    return out
++
++
++@pytest.fixture(autouse=True)
++def _clean_supervision():
++    supervision.clear_supervision()
++    yield
++    supervision.clear_supervision()
++
++
++def _supervisor(clock, source, *, interval=INTERVAL):
++    events = []
++    sup = supervision.WorkerSupervisor(
++        clock=clock,
++        list_workers=lambda: list(source),
++        enqueue=lambda evt: (process_registry.completion_queue.put(evt), events.append(evt)),
++        interval=interval,
++    )
++    return sup, events
++
++
++def test_check_runs_every_fifteen_minutes_only_once_per_interval():
++    clock = _Clock(0)
++    source = [_record(progress=0.0)]
++    sup, events = _supervisor(clock, source)
++    with _clean_queue():
++        sup.tick()  # first observation: schedules, no check yet
++        assert events == []
++        clock.advance(INTERVAL - 1)
++        sup.tick()
++        assert events == []
++        clock.advance(1)
++        source[0]["seconds_since_progress"] = 10.0
++        sup.tick()
++        assert len(events) == 1
++        evt = events[0]
++        assert evt["type"] == "worker_supervision"
++        assert evt["check_at"] == 900.0
++        assert evt["interval_seconds"] == 900.0
++        assert evt["workers"][0]["health"] == "moving"
++        # Same fake time again: no duplicate check-in.
++        sup.tick()
++        assert len(events) == 1
++        # The parent receives (drains) it; the next interval emits one new check-in.
++        assert _drain_queue() == [evt]
++        clock.advance(INTERVAL)
++        source[0]["seconds_since_progress"] = 5.0
++        sup.tick()
++        assert len(events) == 2
++        assert events[1]["check_at"] == 1800.0
++        assert events[0]["event_id"] != events[1]["event_id"]
++        assert len(_drain_queue()) == 1
++
++
++def test_scheduler_keeps_staggered_owners_on_their_own_deadlines(monkeypatch):
++    clock = _Clock(0)
++    source = [_record()]
++    sup, events = _supervisor(clock, source)
++    stop = Event()
++
++    class DispatchWake:
++        waits = 0
++
++        def clear(self):
++            pass
++
++        def wait(self, timeout):
++            self.waits += 1
++            if self.waits == 1:
++                clock.advance(450)
++                source.append(_record("later", owner=OWNER_B, dispatched_at=450))
++                return True
++            if self.waits == 4:
++                stop.set()
++                return True
++            clock.advance(timeout)
++            return False
++
++    monkeypatch.setattr(supervision, "_default_supervisor", sup)
++    monkeypatch.setattr(supervision, "_thread_stop", stop)
++    monkeypatch.setattr(supervision, "_wake_event", DispatchWake())
++    with _clean_queue():
++        supervision._supervision_loop()
++        assert [(evt["owner_sid"], evt["check_at"]) for evt in events] == [
++            ("parent-a", 900.0), ("parent-b", 1350.0)]
++
++
++def test_moving_progress_advances_and_silent_is_not_stalled():
++    clock = _Clock(0)
++    source = [_record(delegation_id="busy", progress=0.0, in_tool=True,
++                      children_activity=[{"api_calls": 1, "current_tool": "read_file",
++                                          "seconds_since_activity": 0.0}])]
++    sup, events = _supervisor(clock, source)
++    with _clean_queue():
++        sup.tick()
++        clock.advance(INTERVAL)
++        # No progress in the whole interval; the host stall detector has not tripped.
++        source[0].update(seconds_since_progress=INTERVAL,
++                         children_activity=[{"api_calls": 1, "current_tool": "read_file",
++                                             "seconds_since_activity": INTERVAL}])
++        sup.tick()
++        assert len(events) == 1
++        row = events[0]["workers"][0]
++        assert row["health"] == "silent"
++        assert row["status"] == "running"
++        assert row["stalled"] is False
++        assert "stall" not in row["health"]
++
++
++def test_missing_progress_signal_is_unknown_not_stalled():
++    clock = _Clock(0)
++    source = [_record(delegation_id="mute", progress=None)]
++    sup, events = _supervisor(clock, source)
++    with _clean_queue():
++        sup.tick()
++        clock.advance(INTERVAL)
++        sup.tick()
++        assert len(events) == 1
++        row = events[0]["workers"][0]
++        assert row["health"] == "unknown"
++        assert row["progress_age_seconds"] is None
++        assert row["stalled"] is False
++        text = format_process_notification(events[0])
++        assert "unknown" in text.lower()
++        assert "not stalled" in text.lower()
++
++
++def test_host_stall_state_is_reported_as_suspected_stall_not_timer_verdict():
++    clock = _Clock(0)
++    source = [_record(delegation_id="stuck", status="stalling", progress=600.0,
++                      stalled_after_quiet_seconds=600.0, stall_threshold_seconds=450.0,
++                      stall_phase="idle")]
++    sup, events = _supervisor(clock, source)
++    with _clean_queue():
++        sup.tick()
++        clock.advance(INTERVAL)
++        sup.tick()
++        row = events[0]["workers"][0]
++        assert row["health"] == "stalled"
++        assert row["stalled"] is True
++        assert row["stalled_after_quiet_seconds"] == 600.0
++
++
++def test_failed_worker_is_reported_once_while_another_child_is_active():
++    clock = _Clock(0)
++    source = [_record(delegation_id="ok", progress=0.0),
++              _record(delegation_id="bad", status="failed", progress=None)]
++    sup, events = _supervisor(clock, source)
++    with _clean_queue():
++        sup.tick()
++        clock.advance(INTERVAL)
++        source[0]["seconds_since_progress"] = 5.0
++        sup.tick()
++        assert [(w["delegation_id"], w["health"]) for w in events[0]["workers"]] == [
++            ("ok", "moving"), ("bad", "failed")]
++        # The parent drained the first check-in before the next interval.
++        _drain_queue()
++        # Next check still reports the active child but never repeats the terminal failure.
++        clock.advance(INTERVAL)
++        source[0]["seconds_since_progress"] = 5.0
++        sup.tick()
++        assert len(events) == 2
++        assert [w["delegation_id"] for w in events[1]["workers"]] == ["ok"]
++
++
++def test_completed_stop_timeout_cleanup_ends_checks_and_state():
++    for terminal in ("completed", "interrupted", "timeout", "failed"):
++        clock = _Clock(0)
++        source = [_record(progress=0.0)]
++        sup, events = _supervisor(clock, source)
++        with _clean_queue():
++            sup.tick()
++            clock.advance(INTERVAL)
++            source[0]["seconds_since_progress"] = 5.0
++            sup.tick()
++            assert len(events) == 1
++            source[0]["status"] = terminal
++            source[0]["progress"] = None
++            clock.advance(INTERVAL)
++            sup.tick()
++            assert len(events) == 1, terminal
++            assert sup.status(session_key="sess-a")["owners"] == []
++        assert sup.status(session_key="sess-a")["owners"] == []
++
++
++def test_explicit_cancel_clears_tracked_state_without_event():
++    clock = _Clock(0)
++    source = [_record(progress=0.0)]
++    sup, events = _supervisor(clock, source)
++    with _clean_queue():
++        sup.tick()
++        clock.advance(INTERVAL)
++        source[0]["seconds_since_progress"] = 5.0
++        sup.tick()
++        assert len(events) == 1
++        owner_key = sup.status(session_key="sess-a")["owners"][0]["owner_key"]
++        assert sup.cancel(owner_key) is True
++        assert events[0].get("_supervision_invalidated") is True
++        assert events == events[:1]
++        clock.advance(INTERVAL)
++        sup.tick()  # a fresh observation only schedules again; no stale check-in
++        assert len(events) == 1
++
++
++def test_owner_session_only_routing_and_safe_boundary_queue():
++    clock = _Clock(0)
++    source = [_record(delegation_id="a-1", owner=OWNER_A, progress=0.0),
++              _record(delegation_id="b-1", owner=OWNER_B, progress=0.0)]
++    sup, events = _supervisor(clock, source)
++    with _clean_queue():
++        sup.tick()
++        clock.advance(INTERVAL)
++        for rec in source:
++            rec["seconds_since_progress"] = 5.0
++        # Parent is busy: the check-in only queues; nothing runs a model turn here.
++        sup.tick()
++        assert len(events) == 2
++        by_owner = {e["session_key"]: e for e in events}
++        assert set(by_owner) == {"sess-a", "sess-b"}
++        assert by_owner["sess-a"]["origin_ui_session_id"] == "ui-a"
++        assert by_owner["sess-a"]["workers"][0]["delegation_id"] == "a-1"
++        # The real process-registry seam: another owner takes only its own check-in and
++        # the rest stays queued for the owning session.
++        b_drained = process_registry.drain_notifications(session_key="sess-b", include_delegations=False)
++        assert [e["session_key"] for e, _text in b_drained] == ["sess-b"]
++        assert [e["session_key"] for e in _drain_queue()] == ["sess-a"]
++        with _clean_queue():
++            source[:] = [source[0]]
++            clock.advance(INTERVAL)
++            source[0]["seconds_since_progress"] = 5.0
++            sup.tick()
++            assert len(events) == 3
++            drained = process_registry.drain_notifications(session_key="sess-a", include_delegations=False)
++            assert [e["type"] for e, _text in drained] == ["worker_supervision"]
++            assert drained[0][0]["session_key"] == "sess-a"
++            assert drained[0][0]["workers"][0]["delegation_id"] == "a-1"
++            assert "[WORKER CHECK-IN" in drained[0][1]
++            assert _drain_queue() == []
++
++
++def test_drift_is_left_to_the_parent_and_timer_never_steers_or_restarts():
++    clock = _Clock(0)
++    source = [_record(delegation_id="w-1", goal="Fix login redirect bug", progress=0.0)]
++    sup, events = _supervisor(clock, source)
++    with _clean_queue():
++        sup.tick()
++        clock.advance(INTERVAL)
++        # Worker is actively progressing, but on files unrelated to its brief.
++        source[0].update(goal="Fix login redirect bug", seconds_since_progress=4.0,
++                         children_activity=[{"api_calls": 7, "current_tool": "write_file",
++                                             "seconds_since_activity": 4.0}])
++        with patch("agent.subagents.registry.interrupt_subagent", side_effect=AssertionError("auto stop")), \
++             patch("agent.subagents.registry.steer_subagent", side_effect=AssertionError("auto steer")), \
++             patch("agent.subagents.background.interrupt_for_session", side_effect=AssertionError("auto stop")):
++            sup.tick()
++        assert len(events) == 1
++        row = events[0]["workers"][0]
++        assert row["health"] == "moving"
++        assert row["goal"] == "Fix login redirect bug"
++        assert "drift" not in row
++        assert row.get("current_tool") == "write_file"
++        text = format_process_notification(events[0])
++        assert "Fix login redirect bug" in text
++        assert "write_file" in text
++        assert "parent" in text.lower()
++        assert "drift" in text.lower()  # only states the timer does not judge drift
++        assert events[0]["type"] not in ("async_delegation", "completion")
++        assert "results" not in events[0] and "summary" not in events[0]
++
++
++def test_check_in_is_bounded_and_native_wake_notice_wiring():
++    clock = _Clock(0)
++    source = [_record(delegation_id=f"w-{i}", goal="g" * 400, progress=0.0) for i in range(20)]
++    sup, events = _supervisor(clock, source)
++    assert "worker_supervision" in WAKE_NOTICE_KINDS
++    with _clean_queue():
++        sup.tick()
++        clock.advance(INTERVAL)
++        for rec in source:
++            rec["seconds_since_progress"] = 3.0
++        sup.tick()
++        assert len(events) == 1
++        evt = events[0]
++        assert len(evt["workers"]) <= supervision.MAX_WORKERS_PER_CHECK_IN
++        assert evt["truncated"] is True
++        assert all(len(w["goal"]) <= supervision.MAX_GOAL_CHARS for w in evt["workers"])
++        text = format_process_notification(evt)
++        assert len(text) <= supervision.MAX_NOTICE_CHARS + 200
++        assert "[WORKER CHECK-IN" in text
++        assert "20 worker" in text or "truncated" in text.lower()
++
++
++def test_public_status_seam_reports_health_and_schedule():
++    clock = _Clock(0)
++    source = [_record(delegation_id="w-1", progress=0.0)]
++    sup, events = _supervisor(clock, source)
++    with _clean_queue():
++        sup.tick()
++        status = sup.status(session_key="sess-a")
++        owner = status["owners"][0]
++        assert owner["next_check_at"] == 900.0
++        assert owner["last_check_at"] is None
++        assert owner["workers"][0]["delegation_id"] == "w-1"
++        assert owner["workers"][0]["health"] == "moving"
++        assert sup.status(session_key="other")["owners"] == []
++        clock.advance(INTERVAL)
++        source[0]["seconds_since_progress"] = 5.0
++        sup.tick()
++        owner = sup.status(session_key="sess-a")["owners"][0]
++        assert owner["last_check_at"] == 900.0
++        assert owner["next_check_at"] == 1800.0
++        assert owner["workers"][0]["health"] == "moving"
++
++
++def test_busy_owner_coalesces_to_one_pending_check_in_and_refreshes_it():
++    clock = _Clock(0)
++    source = [_record(delegation_id="busy", progress=0.0)]
++    sup, events = _supervisor(clock, source)
++    with _clean_queue():
++        sup.tick()
++        clock.advance(INTERVAL)
++        source[0]["seconds_since_progress"] = 5.0
++        sup.tick()
++        assert len(events) == 1 and process_registry.completion_queue.qsize() == 1
++        first = events[0]
++        first_id = first["event_id"]
++        # The parent is busy for another whole interval: no second queued event, one refreshed row.
++        clock.advance(INTERVAL)
++        source[0]["seconds_since_progress"] = 3.0
++        sup.tick()
++        assert len(events) == 1, "busy owner must not accumulate queued check-ins"
++        assert process_registry.completion_queue.qsize() == 1
++        pending = process_registry.completion_queue.queue[0]
++        assert pending is first
++        assert pending["event_id"] == first_id
++        assert pending["check_at"] == 1800.0
++        assert pending["workers"][0]["health"] == "moving"
++        # Once drained, the next due boundary creates a fresh check-in identity.
++        assert _drain_queue() == [pending]
++        clock.advance(INTERVAL)
++        source[0]["seconds_since_progress"] = 2.0
++        sup.tick()
++        assert len(events) == 2 and events[1]["event_id"] != first_id
++        assert process_registry.completion_queue.qsize() == 1
++
++
++def test_pending_check_in_is_invalidated_on_terminal_stop_or_cancel():
++    for terminal in ("completed", "interrupted", "timeout"):
++        clock = _Clock(0)
++        source = [_record(delegation_id="w", progress=0.0)]
++        sup, events = _supervisor(clock, source)
++        with _clean_queue():
++            sup.tick()
++            clock.advance(INTERVAL)
++            source[0]["seconds_since_progress"] = 5.0
++            sup.tick()
++            evt = events[0]
++            assert sup.status(session_key="sess-a")["owners"]
++            source[0]["status"] = terminal
++            clock.advance(1)
++            sup.tick()
++            assert evt.get("_supervision_invalidated") is True, terminal
++            assert format_process_notification(evt) is None
++            assert should_surface_notification(evt) is False
++            assert supervision.validate_supervision_event(evt, list_workers=lambda: list(source)) is False
++            assert sup.status(session_key="sess-a")["owners"] == []
++        _drain_queue()
++
++    clock = _Clock(0)
++    source = [_record(delegation_id="w", progress=0.0)]
++    sup, events = _supervisor(clock, source)
++    with _clean_queue():
++        sup.tick()
++        clock.advance(INTERVAL)
++        source[0]["seconds_since_progress"] = 5.0
++        sup.tick()
++        owner_key = sup.status(session_key="sess-a")["owners"][0]["owner_key"]
++        assert sup.cancel(owner_key) is True
++        assert events[0].get("_supervision_invalidated") is True
++        assert format_process_notification(events[0]) is None
++
++
++def test_rounding_and_clock_phase_jitter_is_not_progress():
++    clock = _Clock(0.0)
++    source = [_record(delegation_id="stale", progress=0.0)]
++    sup, events = _supervisor(clock, source)
++    with _clean_queue():
++        sup.tick()
++        clock.now = 900.0
++        source[0]["seconds_since_progress"] = 900.0
++        sup.tick()
++        assert events[0]["workers"][0]["health"] == "silent"
++        _drain_queue()
++        # The old now-age marker changed by 0.03 only from rounding/clock phase.
++        clock.now = 1800.03
++        source[0]["seconds_since_progress"] = 1800.0
++        sup.tick()
++        assert len(events) == 2
++        assert events[1]["workers"][0]["health"] == "silent"
++
++
++def test_unscoped_or_foreign_backend_records_stay_unsupervised():
++    clock = _Clock(0)
++    source = [
++        _record(delegation_id="legacy", progress=0.0, scope=False),
++        _record(delegation_id="other", progress=0.0,
++                scope={"backend": "other", "owner_sid": "parent-a", "profile_home": "profile-a"}),
++        _record(delegation_id="partial", progress=0.0,
++                scope={"backend": "orchestra", "owner_sid": "parent-a"}),
++    ]
++    sup, events = _supervisor(clock, source)
++    with _clean_queue():
++        sup.tick()
++        clock.advance(INTERVAL)
++        for rec in source:
++            rec["seconds_since_progress"] = 5.0
++        sup.tick()
++        assert events == []
++        assert sup.status(session_key="sess-a")["owners"] == []
++        assert supervision.validate_supervision_event(
++            {"type": "worker_supervision", "backend": "orchestra", "owner_sid": "parent-a",
++             "profile_home": "profile-a", "session_id": "parent-a"},
++            list_workers=lambda: list(source)) is False
++
++
++def test_host_finalize_and_stop_hooks_invalidate_pending_check_in(monkeypatch):
++    from agent.subagents import background as ad
++    clock = _Clock(0)
++    source = [_record(delegation_id="w", progress=0.0)]
++    sup, events = _supervisor(clock, source)
++    monkeypatch.setattr(supervision, "_default_supervisor", sup)
++    with _clean_queue():
++        sup.tick()
++        clock.advance(INTERVAL)
++        source[0]["seconds_since_progress"] = 5.0
++        sup.tick()
++        evt = events[0]
++        source[0]["status"] = "completed"
++        ad._note_supervision_terminal(SCOPE_A)
++        assert evt.get("_supervision_invalidated") is True
++        assert format_process_notification(evt) is None
++
++    clock = _Clock(0)
++    source = [_record(delegation_id="w2", progress=0.0)]
++    sup, events = _supervisor(clock, source)
++    monkeypatch.setattr(supervision, "_default_supervisor", sup)
++    with _clean_queue():
++        sup.tick()
++        clock.advance(INTERVAL)
++        source[0]["seconds_since_progress"] = 5.0
++        sup.tick()
++        ad._invalidate_supervision_scope(SCOPE_A)
++        assert events[0].get("_supervision_invalidated") is True
++        assert supervision.validate_supervision_event(events[0], list_workers=lambda: list(source)) is False
++
++
++def test_restart_drops_state_and_never_recreates_check_ins_for_recovered_dead_workers():
++    clock = _Clock(1000.0)
++    recovered = [_record(delegation_id="dead", status="interrupted", progress=None, scope=SCOPE_A)]
++    sup, events = _supervisor(clock, recovered)
++    with _clean_queue():
++        sup.tick()
++        assert events == []
++        assert sup.status(session_key="sess-a")["owners"] == []
++        # A fresh supervisor (process restart) has no durable pending check-ins.
++        restarted, restarted_events = _supervisor(clock, recovered)
++        restarted.tick()
++        assert restarted_events == []
++        assert restarted.status(session_key="sess-a")["owners"] == []
++        assert process_registry.completion_queue.qsize() == 0
+diff --git a/tests/agent/subagents/test_worker_supervision_host.py b/tests/agent/subagents/test_worker_supervision_host.py
+new file mode 100644
+index 0000000000..b65408df3a
+--- /dev/null
++++ b/tests/agent/subagents/test_worker_supervision_host.py
+@@ -0,0 +1,213 @@
++"""SC7 host seams: a real registered multi-worker Orchestra batch starts supervision,
++and check-ins are scoped by host-owned Orchestra scope + profile + owner session.
++
++Uses the real delegate_task batch path (registered_batch / dispatch_async_delegation_batch)
++with a bound-start Orchestra provider fixture; no provider calls are made.
++"""
++from __future__ import annotations
++
++import json
++import threading
++import time
++from contextlib import contextmanager
++from unittest.mock import MagicMock, patch
++
++import pytest
++
++from agent.delegation_provider import DelegationProvider
++from agent.delegation_registry import register_provider, restore_registration
++from agent.subagents import background as ad
++from agent.subagents import spawn as dt
++from agent.subagents import supervision
++from approval.context import reset_current_session_key, set_current_session_key
++from gateway.session_context import clear_session_vars, set_session_vars
++from hermes_constants import hermes_home_key
++from terminal_backends.process_registry import process_registry
++
++_SELECTOR = "custom:session-fixture"
++_PROVIDER_CONFIG = {"providers": {"session-fixture": {
++    "base_url": "https://child.invalid/v1", "api_key": "fixture-session-key"}}}
++_DELEGATION_CFG = {
++    "backend": "orchestra",
++    "backends": {"orchestra": {"admission_protocol": "bound-start-v1", "observe_bound_child_outcomes": False}},
++    "max_concurrent_children": 8,
++    "independent_completions": True,
++}
++_ROUTE = "agent:default:discord:dm:42"
++_OWNER_SID = "shared-owner-sid"
++
++
++class _OrchestraBoundProvider(DelegationProvider):
++    name = "orchestra"
++
++    def __init__(self):
++        self.proposed = []
++
++    def task_parameters(self, config):
++        return {"alias": {"type": "string"}}
++
++    def route_task(self, task, config):
++        raise AssertionError("bound-start config must use propose_bound_start")
++
++    def propose_bound_start(self, task, lookup):
++        self.proposed.append(dict(task))
++        return {"revision": 0, "role": "scout", "alias": "worker-alias", "selector": _SELECTOR,
++                "model": "Exact/Model", "reasoning_effort": None, "execution_profile": "web"}
++
++    def commit_bound_start(self, proposal, attempt_id, attestation):
++        return {"attempt_id": attempt_id, "at": 1, "newly_recorded": True}
++
++    def commit_bound_start_observed_v1(self, proposal, attempt_id, attestation):
++        return {"attempt_id": attempt_id, "at": 1, "newly_recorded": True}
++
++    def read_bound_start_receipt(self, proposal, attempt_id, attestation):
++        return {"attempt_id": attempt_id, "at": 1, "newly_recorded": False}
++
++    def record_bound_child_outcome_v1(self, attempt_id, outcome):
++        return None
++
++
++class _Clock:
++    def __init__(self, now):
++        self.now = float(now)
++
++    def __call__(self):
++        return self.now
++
++
++def _parent(session_id):
++    parent = MagicMock()
++    parent._delegate_depth = 0
++    parent.session_id = session_id
++    parent._delegation_backend = "orchestra"
++    parent._interrupt_requested = False
++    parent._active_children = []
++    parent._active_children_lock = None
++    parent.model = "fixture-model"
++    parent.request_overrides = None
++    parent._fallback_chain = None
++    parent.persistence = None
++    parent.valid_tool_names = {"web_search", "web_extract"}
++    return parent
++
++
++@contextmanager
++def _session(route, sid, ui_session_id):
++    key_token = set_current_session_key(route)
++    context_tokens = set_session_vars(
++        platform="discord", source="gateway", chat_id="42", chat_type="dm", user_id="42",
++        user_name="human", session_key=route, session_id=sid, ui_session_id=ui_session_id,
++    )
++    try:
++        yield
++    finally:
++        reset_current_session_key(key_token)
++        clear_session_vars(context_tokens)
++
++
++def _fake_builder(children):
++    def build(**kw):
++        child = MagicMock()
++        child._delegate_role = "leaf"
++        child._subagent_id = f"fixture-child-{len(children)}"
++        child.session_id = child._subagent_id
++        child.model = kw.get("model")
++        child.provider = "custom"
++        if kw.get("bound_start") is not None:
++            child._delegate_bound_start = kw["bound_start"]
++        children.append(child)
++        return child
++    return build
++
++
++def _blocking_runner(gate):
++    def run(task_index=0, goal="", child=None, parent_agent=None, **kw):
++        gate.wait(timeout=30)
++        return {"task_index": task_index, "status": "completed", "summary": f"done {goal}",
++                "api_calls": 1, "duration_seconds": 0.1, "model": "fixture-model", "exit_reason": "completed"}
++    return run
++
++
++@pytest.fixture(autouse=True)
++def _clean_host():
++    supervision.stop_supervision()
++    ad._reset_for_tests()
++    while not process_registry.completion_queue.empty():
++        process_registry.completion_queue.get_nowait()
++    yield
++    supervision.stop_supervision()
++    ad._reset_for_tests()
++    while not process_registry.completion_queue.empty():
++        process_registry.completion_queue.get_nowait()
++
++
++def test_real_registered_multi_worker_batch_starts_scoped_supervision_and_isolates_profiles(tmp_path, monkeypatch):
++    profile_a, profile_b = tmp_path / "profile-a", tmp_path / "profile-b"
++    profile_a.mkdir()
++    profile_b.mkdir()
++    provider = _OrchestraBoundProvider()
++    scopes = []
++    for home in (profile_a, profile_b):
++        monkeypatch.setenv("HERMES_HOME", str(home))
++        scope = hermes_home_key()
++        scopes.append(scope)
++        register_provider(provider, scope=scope)
++
++    monkeypatch.setattr("agent.subagents.config._load_config", lambda: dict(_DELEGATION_CFG))
++    monkeypatch.setattr("hermes_cli.runtime_provider.load_config", lambda: _PROVIDER_CONFIG)
++    gate = threading.Event()
++    children = []
++    monkeypatch.setattr(dt, "_build_child_agent", _fake_builder(children))
++    monkeypatch.setattr(dt, "_run_single_child", _blocking_runner(gate))
++
++    tasks = [{"goal": "worker one", "context": "brief one"},
++             {"goal": "worker two", "context": "brief two"}]
++    try:
++        for home, parent in ((profile_a, _parent(_OWNER_SID)), (profile_b, _parent(_OWNER_SID))):
++            monkeypatch.setenv("HERMES_HOME", str(home))
++            with _session(_ROUTE, _OWNER_SID, "shared-ui"):
++                out = dt.delegate_task(tasks=tasks, background=True, parent_agent=parent)
++            parsed = json.loads(out)
++            assert parsed.get("status") == "dispatched", parsed
++
++        # The real registered_batch path started the host supervisor (no _dispatch-only hook).
++        assert supervision._thread is not None and supervision._thread.is_alive()
++
++        records = [r for r in ad.list_async_delegations() if r.get("status") == "running"]
++        assert len(records) == 4, records  # 2 workers per profile, independent units
++        by_profile = {}
++        for record in records:
++            scope = record.get("supervision_scope")
++            assert scope and scope["backend"] == "orchestra" and scope["owner_sid"] == _OWNER_SID
++            assert record["profile_home"] == scope["profile_home"]
++            by_profile.setdefault(scope["profile_home"], set()).add(record["delegation_id"])
++        assert set(by_profile) == set(scopes)
++        assert all(len(ids) == 2 for ids in by_profile.values())
++
++        clock = _Clock(max(float(r["dispatched_at"]) for r in records))
++        sup = supervision.WorkerSupervisor(
++            clock=clock, list_workers=ad.list_async_delegations,
++            enqueue=process_registry.completion_queue.put, interval=supervision.SUPERVISION_INTERVAL_SECONDS,
++        )
++        sup.tick()
++        clock.now += supervision.SUPERVISION_INTERVAL_SECONDS
++        emitted = sup.tick()
++        assert len(emitted) == 2, "each profile+owner is an independent 15-minute owner"
++        for evt in emitted:
++            profile = evt["profile_home"]
++            assert profile in scopes
++            assert evt["session_key"] == _ROUTE and evt["session_id"] == _OWNER_SID
++            ids = {w["delegation_id"] for w in evt["workers"]}
++            assert ids == by_profile[profile], "a check-in contains only its own profile's workers"
++            assert all(w["health"] == "moving" for w in evt["workers"])
++        assert {e["owner_key"] for e in emitted} == {
++            supervision._owner_key_from_scope({"backend": "orchestra", "owner_sid": _OWNER_SID,
++                                               "profile_home": scope}) for scope in scopes}
++    finally:
++        gate.set()
++        deadline = time.monotonic() + 5.0
++        while ad.active_count() and time.monotonic() < deadline:
++            time.sleep(0.02)
++        for home in (profile_a, profile_b):
++            monkeypatch.setenv("HERMES_HOME", str(home))
++            restore_registration(provider.name, provider, None, scope=hermes_home_key())
+diff --git a/tests/agent/subagents/test_worker_supervision_lifecycle.py b/tests/agent/subagents/test_worker_supervision_lifecycle.py
+new file mode 100644
+index 0000000000..b9b7a7e448
+--- /dev/null
++++ b/tests/agent/subagents/test_worker_supervision_lifecycle.py
+@@ -0,0 +1,90 @@
++"""SC7 lifecycle guards for worker check-ins: exact host owner + captured active workers."""
++from __future__ import annotations
++
++import copy
++
++import pytest
++
++from agent.subagents import supervision
++from tests.agent.subagents.test_worker_supervision import (
++    INTERVAL, OWNER_A, SCOPE_A, _Clock, _record, _supervisor,
++)
++
++
++@pytest.fixture(autouse=True)
++def _clean_supervision():
++    supervision.clear_supervision()
++    yield
++    supervision.clear_supervision()
++
++
++def test_check_in_guard_captures_exact_owner_and_active_worker_ids():
++    clock = _Clock(0)
++    source = [_record("d-1", progress=0.0), _record("d-2", progress=0.0)]
++    sup, events = _supervisor(clock, source)
++    sup.tick()
++    clock.advance(INTERVAL)
++    sup.tick()
++    assert len(events) == 1
++    evt = events[0]
++    guard = evt["worker_supervision_guard"]
++    assert guard["backend"] == "orchestra"
++    assert guard["profile_home"] == SCOPE_A["profile_home"]
++    assert guard["owner_sid"] == SCOPE_A["owner_sid"]
++    assert guard["captured_worker_ids"] == ["d-1", "d-2"]
++    assert supervision.validate_supervision_event(evt, list_workers=lambda: source) is True
++
++    # A newer sibling does not keep a stale check-in alive: only captured active IDs count.
++    finished = [{**rec, "status": "completed"} for rec in source]
++    newer = _record("d-new", status="running", progress=0.0)
++    assert supervision.validate_supervision_event(evt, list_workers=lambda: finished + [newer]) is False
++
++
++def test_validation_rejects_foreign_profile_same_sid_and_ambiguous_status():
++    clock = _Clock(0)
++    source_a = [_record("d-a", progress=0.0)]
++    sup_a, ev_a = _supervisor(clock, source_a)
++    sup_a.tick()
++    clock.advance(INTERVAL)
++    sup_a.tick()
++    evt_a = ev_a[0]
++
++    foreign = _record("d-b", owner=OWNER_A, progress=0.0, scope={
++        "backend": "orchestra", "owner_sid": SCOPE_A["owner_sid"], "profile_home": "profile-b"})
++    assert supervision.validate_supervision_event(evt_a, list_workers=lambda: [source_a[0], foreign]) is True
++    assert supervision.validate_supervision_event(
++        evt_a, list_workers=lambda: [source_a[0], foreign], profile_home="profile-b") is False
++    assert supervision.validate_supervision_event(
++        evt_a, list_workers=lambda: [source_a[0], foreign], profile_home="profile-a") is True
++
++    # Two owners sharing one SID across profiles: unqualified status must not leak either one.
++    owner_shared = {"session_key": "shared-key", "parent_session_id": "shared-sid",
++                    "origin_ui_session_id": "shared-ui"}
++    rec_a = _record("d-a", owner=owner_shared, progress=0.0, scope={
++        "backend": "orchestra", "owner_sid": "shared-sid", "profile_home": "profile-a"})
++    rec_b = _record("d-b", owner=owner_shared, progress=0.0, scope={
++        "backend": "orchestra", "owner_sid": "shared-sid", "profile_home": "profile-b"})
++    sup = supervision.WorkerSupervisor(
++        clock=_Clock(0), list_workers=lambda: [rec_a, rec_b], enqueue=lambda _e: None, interval=INTERVAL)
++    sup.tick()
++    assert sup.status(session_key="shared-key")["owners"] == []
++    only_a = sup.status(session_key="shared-key", profile_home="profile-a")
++    assert [o["scope"]["profile_home"] for o in only_a["owners"]] == ["profile-a"]
++    only_b = sup.status(parent_session_id="shared-sid", profile_home="profile-b")
++    assert [o["scope"]["profile_home"] for o in only_b["owners"]] == ["profile-b"]
++    assert sup.status(session_key="shared-key", profile_home="profile-c")["owners"] == []
++
++
++def test_removed_captured_worker_event_is_terminal_not_revived_by_copy():
++    clock = _Clock(0)
++    source = [_record("d-only", progress=0.0)]
++    sup, events = _supervisor(clock, source)
++    sup.tick()
++    clock.advance(INTERVAL)
++    sup.tick()
++    evt = events[0]
++    later = copy.deepcopy(evt)
++    source[0]["status"] = "failed"
++    assert supervision.validate_supervision_event(evt, list_workers=lambda: source) is False
++    # Re-validating a restored/copied event at delivery still denies it.
++    assert supervision.validate_supervision_event(later, list_workers=lambda: source) is False
+diff --git a/tests/gateway/test_worker_supervision_delivery.py b/tests/gateway/test_worker_supervision_delivery.py
+new file mode 100644
+index 0000000000..e57b7ccdb7
+--- /dev/null
++++ b/tests/gateway/test_worker_supervision_delivery.py
+@@ -0,0 +1,100 @@
++"""SC7 native delivery: a real registered Orchestra worker-supervision check-in is admitted
++through the gateway session authority to the owning chat, without a synthetic user message."""
++from __future__ import annotations
++
++import json
++import threading
++import time
++from unittest.mock import patch
++
++import pytest
++
++from agent.subagents import background as ad
++from agent.subagents import spawn as dt
++from agent.subagents import supervision
++from agent.delegation_registry import register_provider, restore_registration
++from hermes_constants import hermes_home_key
++from terminal_backends.process_registry import process_registry
++from tests.agent.subagents.test_worker_supervision_host import (
++    _DELEGATION_CFG, _PROVIDER_CONFIG, _Clock, _OrchestraBoundProvider, _blocking_runner,
++    _fake_builder, _parent, _session,
++)
++from tests.gateway.test_automation_notification_category import _native_owner
++
++
++@pytest.fixture(autouse=True)
++def _clean_gateway_supervision():
++    supervision.stop_supervision()
++    ad._reset_for_tests()
++    while not process_registry.completion_queue.empty():
++        process_registry.completion_queue.get_nowait()
++    yield
++    supervision.stop_supervision()
++    ad._reset_for_tests()
++    while not process_registry.completion_queue.empty():
++        process_registry.completion_queue.get_nowait()
++
++
++@pytest.mark.asyncio
++async def test_real_batch_supervision_check_in_delivers_through_gateway_session_authority(tmp_path, monkeypatch):
++    runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, "human-1")
++    route, sid = metadata["gateway_session_key"], metadata["gateway_session_id"]
++    provider = _OrchestraBoundProvider()
++    scope = hermes_home_key()
++    register_provider(provider, scope=scope)
++    monkeypatch.setattr("agent.subagents.config._load_config", lambda: dict(_DELEGATION_CFG))
++    monkeypatch.setattr("hermes_cli.runtime_provider.load_config", lambda: _PROVIDER_CONFIG)
++    gate = threading.Event()
++    children = []
++    monkeypatch.setattr(dt, "_build_child_agent", _fake_builder(children))
++    monkeypatch.setattr(dt, "_run_single_child", _blocking_runner(gate))
++    try:
++        parent = _parent(sid)
++        with _session(route, sid, "gateway-ui"):
++            out = dt.delegate_task(
++                tasks=[{"goal": "Search the fixture documentation for alpha details", "context": "brief one"},
++                       {"goal": "Search the fixture documentation for beta details", "context": "brief two"}],
++                background=True, parent_agent=parent)
++        assert json.loads(out).get("status") == "dispatched", out
++
++        records = [r for r in ad.list_async_delegations() if r.get("status") == "running"]
++        assert len(records) == 2
++        assert all(r["supervision_scope"] == {"backend": "orchestra", "owner_sid": sid,
++                                              "profile_home": scope} for r in records)
++
++        clock = _Clock(max(float(r["dispatched_at"]) for r in records))
++        sup = supervision.WorkerSupervisor(
++            clock=clock, list_workers=ad.list_async_delegations,
++            enqueue=process_registry.completion_queue.put,
++            interval=supervision.SUPERVISION_INTERVAL_SECONDS,
++        )
++        sup.tick()
++        clock.now += supervision.SUPERVISION_INTERVAL_SECONDS
++        emitted = sup.tick()
++        assert len(emitted) == 1
++        evt = emitted[0]
++        assert evt["type"] == "worker_supervision"
++        assert evt["session_id"] == sid and evt["owner_sid"] == sid
++        assert evt["session_key"] == route and evt["profile_home"] == scope
++        assert {w["delegation_id"] for w in evt["workers"]} == {r["delegation_id"] for r in records}
++        assert process_registry.completion_queue.qsize() == 1
++
++        human_rows = len(authority.persistence.admissions.list(
++            session_id=authority.logical_owner(sid), pending_only=False))
++        await runner._drain_watch_notifications(process_registry.completion_queue)
++        rows = authority.persistence.admissions.list(session_id=authority.logical_owner(sid), pending_only=False)
++        assert len(rows) == human_rows + 1, "native completion wake was admitted through session authority"
++        wake = rows[-1]
++        text = str(wake.payload.get("text") or "")
++        envelope = wake.payload.get("native_text_v1") or {}
++        assert "WORKER CHECK-IN" in text or "WORKER CHECK-IN" in str(envelope.get("text") or "")
++        assert "worker_supervision" in str(wake.request_id)
++        assert (envelope.get("automation") or {}).get("identity") == wake.request_id
++        assert process_registry.completion_queue.empty()
++    finally:
++        gate.set()
++        deadline = time.monotonic() + 5.0
++        while ad.active_count() and time.monotonic() < deadline:
++            time.sleep(0.02)
++        restore_registration(provider.name, provider, None, scope=scope)
++        authority.runner.session_store.close_all_db_handles()
+diff --git a/tests/gateway/test_worker_supervision_lifecycle.py b/tests/gateway/test_worker_supervision_lifecycle.py
+new file mode 100644
+index 0000000000..32f942306c
+--- /dev/null
++++ b/tests/gateway/test_worker_supervision_lifecycle.py
+@@ -0,0 +1,188 @@
++"""SC7 gateway admission/recovery lifecycle for worker check-ins.
++
++Proves durable FIFO deduplication, terminal-then-claim cancellation, restart without live
++workers, and dropping removed/foreign queued check-ins without scheduling a turn.
++"""
++from __future__ import annotations
++
++import asyncio
++import copy
++
++import pytest
++
++from agent.subagents import supervision
++from hermes_constants import hermes_home_key
++from terminal_backends.process_registry import process_registry
++from tests.agent.subagents.test_worker_supervision import _Clock, _record
++from tests.gateway.test_automation_notification_category import _native_owner
++
++
++@pytest.fixture(autouse=True)
++def _clean_lifecycle_queue():
++    supervision.clear_supervision()
++    while not process_registry.completion_queue.empty():
++        process_registry.completion_queue.get_nowait()
++    yield
++    supervision.clear_supervision()
++    while not process_registry.completion_queue.empty():
++        process_registry.completion_queue.get_nowait()
++
++
++def _worker(route, sid, scope, delegation_id="d-busy", status="running", progress=0.0):
++    return _record(delegation_id, owner={
++        "session_key": route, "parent_session_id": sid, "origin_ui_session_id": "gateway-ui",
++    }, status=status, progress=progress, scope={
++        "backend": "orchestra", "owner_sid": sid, "profile_home": scope,
++    })
++
++
++def _supervisor_for(source, clock=None):
++    clock = clock or _Clock(0)
++    return supervision.WorkerSupervisor(
++        clock=clock, list_workers=lambda: list(source),
++        enqueue=process_registry.completion_queue.put,
++        interval=supervision.SUPERVISION_INTERVAL_SECONDS,
++    ), clock
++
++
++class _Running:
++    def __init__(self):
++        self.calls = []
++
++    async def __call__(self, event, *_args, **_kwargs):
++        self.calls.append(event)
++        return "should-not-run"
++
++
++@pytest.mark.asyncio
++async def test_busy_durable_admission_coalesces_worker_check_ins_across_intervals(tmp_path, monkeypatch):
++    runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, "human-1")
++    route, sid = metadata["gateway_session_key"], metadata["gateway_session_id"]
++    owner = authority.logical_owner(sid)
++    scope = hermes_home_key()
++    source = [_worker(route, sid, scope)]
++    monkeypatch.setattr(supervision, "_default_list_workers", lambda: list(source))
++    try:
++        sup, clock = _supervisor_for(source)
++        sup.tick()  # observe interval start
++        for interval in range(3):
++            clock.advance(supervision.SUPERVISION_INTERVAL_SECONDS)
++            source[0]["seconds_since_progress"] = float(15 * (interval + 1))
++            emitted = sup.tick()
++            assert len(emitted) == 1
++            await runner._drain_watch_notifications(process_registry.completion_queue)
++            assert process_registry.completion_queue.empty()
++        rows = [row for row in authority.persistence.admissions.list(session_id=owner, pending_only=False)
++                if row.request_id and "worker_supervision" in str(row.request_id)]
++        assert len(rows) == 1, "a busy durable FIFO keeps at most one queued check-in per exact owner"
++        descriptor = rows[0].payload["native_text_v1"]["automation"]
++        assert descriptor["worker_supervision_guard"]["captured_worker_ids"] == ["d-busy"]
++    finally:
++        authority.runner.session_store.close_all_db_handles()
++
++
++@pytest.mark.asyncio
++async def test_terminal_worker_then_claim_drops_queued_check_in_without_a_turn(tmp_path, monkeypatch):
++    runner, authority, adapter, source_obj, metadata = await _native_owner(tmp_path, monkeypatch, "human-1")
++    route, sid = metadata["gateway_session_key"], metadata["gateway_session_id"]
++    owner = authority.logical_owner(sid)
++    scope = hermes_home_key()
++    source = [_worker(route, sid, scope)]
++    monkeypatch.setattr(supervision, "_default_list_workers", lambda: list(source))
++    try:
++        sup, clock = _supervisor_for(source)
++        sup.tick()
++        clock.advance(supervision.SUPERVISION_INTERVAL_SECONDS)
++        assert len(sup.tick()) == 1
++        await runner._drain_watch_notifications(process_registry.completion_queue)
++        rows = authority.persistence.admissions.list(session_id=owner, pending_only=False)
++        worker_row = next(row for row in rows if "worker_supervision" in str(row.request_id))
++        assert worker_row.status == "queued"
++
++        # Settle the earlier human input so the worker check-in is the FIFO head, then end the worker.
++        human_head = authority.persistence.admissions.claim(epoch=authority.epoch, session_id=owner)
++        assert "worker_supervision" not in str(human_head.request_id)
++        authority.persistence.admissions.settle(
++            epoch=authority.epoch, admission_id=human_head.admission_id,
++            generation=human_head.generation, outcome="completed")
++        source[0]["status"] = "completed"
++
++        from gateway.session_contract import SessionRef
++        results = await authority.recover_native_sessions([(sid, source_obj, adapter)])
++        assert results[sid] == "ready"
++        turn = _Running()
++        monkeypatch.setattr(runner, "_handle_message", turn)
++        await authority._drain(SessionRef(authority.profile_id, sid))
++        settled = authority.persistence.admissions.get(admission_id=worker_row.admission_id)
++        assert settled is not None and settled.status == "terminal" and settled.outcome == "cancelled"
++        assert turn.calls == []
++        assert process_registry.completion_queue.empty()
++    finally:
++        authority.runner.session_store.close_all_db_handles()
++
++
++@pytest.mark.asyncio
++async def test_restart_without_live_workers_recovers_and_cancels_pending_check_in(tmp_path, monkeypatch):
++    runner, authority, adapter, source_obj, metadata = await _native_owner(tmp_path, monkeypatch, "human-1")
++    route, sid = metadata["gateway_session_key"], metadata["gateway_session_id"]
++    owner = authority.logical_owner(sid)
++    scope = hermes_home_key()
++    source = [_worker(route, sid, scope)]
++    monkeypatch.setattr(supervision, "_default_list_workers", lambda: list(source))
++    try:
++        sup, clock = _supervisor_for(source)
++        sup.tick()
++        clock.advance(supervision.SUPERVISION_INTERVAL_SECONDS)
++        assert len(sup.tick()) == 1
++        await runner._drain_watch_notifications(process_registry.completion_queue)
++        worker_row = next(row for row in authority.persistence.admissions.list(session_id=owner, pending_only=False)
++                          if "worker_supervision" in str(row.request_id))
++        human_head = authority.persistence.admissions.claim(epoch=authority.epoch, session_id=owner)
++        authority.persistence.admissions.settle(
++            epoch=authority.epoch, admission_id=human_head.admission_id,
++            generation=human_head.generation, outcome="completed")
++
++        # Process restart: no in-memory worker registry survives, same persisted row remains.
++        source.clear()
++        from gateway.session_authority import initialize_session_authority
++        authority = await initialize_session_authority(runner, profile_id="default", instance_id="restarted")
++        results = await authority.recover_native_sessions([(sid, source_obj, adapter)])
++        assert results[sid] == "ready", "a stale check-in must not wedge restart recovery"
++        turn = _Running()
++        monkeypatch.setattr(runner, "_handle_message", turn)
++        from gateway.session_contract import SessionRef
++        await authority._drain(SessionRef(authority.profile_id, sid))
++        settled = authority.persistence.admissions.get(admission_id=worker_row.admission_id)
++        assert settled is not None and settled.status == "terminal" and settled.outcome == "cancelled"
++        assert turn.calls == []
++    finally:
++        authority.runner.session_store.close_all_db_handles()
++
++
++@pytest.mark.asyncio
++async def test_removed_and_foreign_queued_check_ins_are_terminal_not_admitted(tmp_path, monkeypatch):
++    runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, "human-1")
++    route, sid = metadata["gateway_session_key"], metadata["gateway_session_id"]
++    owner = authority.logical_owner(sid)
++    scope = hermes_home_key()
++    source = [_worker(route, sid, scope)]
++    monkeypatch.setattr(supervision, "_default_list_workers", lambda: list(source))
++    try:
++        sup, clock = _supervisor_for(source)
++        sup.tick()
++        clock.advance(supervision.SUPERVISION_INTERVAL_SECONDS)
++        evt = sup.tick()[0]
++        removed = copy.deepcopy(evt)
++        foreign = copy.deepcopy(evt)
++        foreign["profile_home"] = "profile-foreign"
++        foreign["worker_supervision_guard"]["profile_home"] = "profile-foreign"
++        source.clear()  # captured worker removed
++        process_registry.completion_queue.put(removed)
++        process_registry.completion_queue.put(foreign)
++        before = len(authority.persistence.admissions.list(session_id=owner, pending_only=False))
++        await runner._drain_watch_notifications(process_registry.completion_queue)
++        after = authority.persistence.admissions.list(session_id=owner, pending_only=False)
++        assert len(after) == before, "neither removed nor foreign queued check-ins may admit"
++        assert process_registry.completion_queue.empty()
++    finally:
++        authority.runner.session_store.close_all_db_handles()
+diff --git a/tests/tui_gateway/test_worker_supervision_scope_lifecycle.py b/tests/tui_gateway/test_worker_supervision_scope_lifecycle.py
+new file mode 100644
+index 0000000000..3d38f95ba0
+--- /dev/null
++++ b/tests/tui_gateway/test_worker_supervision_scope_lifecycle.py
+@@ -0,0 +1,168 @@
++"""SC7 TUI/Desktop delivery guard, same-SID profile scoping, and one-pending desktop park."""
++from __future__ import annotations
++
++import contextlib
++import queue
++import threading
++from types import SimpleNamespace
++
++import pytest
++
++from agent.subagents import supervision
++from terminal_backends.process_registry import process_registry
++from tests.agent.subagents.test_worker_supervision import INTERVAL, _Clock, _record
++from tui_gateway import notification_park, server
++
++
++def _session(key: str, profile: str) -> dict:
++    return {"session_key": key, "history_lock": threading.RLock(), "running": False, "history": [],
++            "agent": None, "profile_home": profile, "_finalized": False}
++
++
++def _registry() -> SimpleNamespace:
++    return SimpleNamespace(completion_queue=queue.Queue(), is_completion_consumed=lambda _sid: False,
++                           restore_completions=lambda: 0)
++
++
++def _source(route: str, sid: str, profile: str, delegation_id: str = "d-tui"):
++    return _record(delegation_id, owner={
++        "session_key": route, "parent_session_id": sid, "origin_ui_session_id": "ui-a",
++    }, progress=0.0, scope={"backend": "orchestra", "owner_sid": sid, "profile_home": profile})
++
++
++def _make_supervisor(source, *, pending_probe=lambda _evt: False):
++    clock = _Clock(0)
++    sup = supervision.WorkerSupervisor(
++        clock=clock, list_workers=lambda: list(source), enqueue=lambda _evt: None,
++        interval=INTERVAL, pending_probe=pending_probe)
++    return sup, clock
++
++
++def _emit(sup, clock, source, progress: float):
++    clock.advance(INTERVAL)
++    source[0]["seconds_since_progress"] = progress
++    emitted = sup.tick()
++    return emitted[0] if emitted else None
++
++
++@pytest.fixture(autouse=True)
++def _isolated_tui(monkeypatch):
++    monkeypatch.setattr(notification_park, "_parked", [])
++    monkeypatch.setattr(server, "_sessions", {})
++    monkeypatch.setattr(server, "_emit", lambda *a, **k: None)
++    monkeypatch.setattr(server, "_background_notifications_off", lambda _session: False)
++    submissions = []
++
++    def _submit(rid, sid, session, text, **kwargs):
++        submissions.append((sid, text, kwargs))
++        return True
++
++    monkeypatch.setattr(server, "_run_prompt_submit", _submit)
++    monkeypatch.setattr("agent.subagents.background.claim_event_delivery", lambda evt, consumer: "claimed")
++    monkeypatch.setattr("agent.subagents.background.complete_event_delivery", lambda *a, **k: None)
++    monkeypatch.setattr("agent.subagents.background.release_event_delivery", lambda *a, **k: None)
++    monkeypatch.setattr("agent.subagents.background.return_completion_offer", lambda _evt: None)
++    # Keep the shared completion queue isolated for the default pending_probe.
++    drained = []
++    while not process_registry.completion_queue.empty():
++        drained.append(process_registry.completion_queue.get_nowait())
++    supervision.clear_supervision()
++    yield submissions
++    supervision.clear_supervision()
++    notification_park.clear()
++    while not process_registry.completion_queue.empty():
++        process_registry.completion_queue.get_nowait()
++
++
++def test_same_sid_across_profiles_cannot_claim_or_deliver_a_foreign_check_in(tmp_path, monkeypatch, _isolated_tui):
++    submissions = _isolated_tui
++    profile_a, profile_b = str(tmp_path / "profile-a"), str(tmp_path / "profile-b")
++    source_a = [_source("shared-session-key", "parent-a", profile_a)]
++    monkeypatch.setattr(supervision, "_default_list_workers", lambda: list(source_a))
++    sup_a, clock_a = _make_supervisor(source_a)
++    sup_a.tick()  # observe
++    evt_a = _emit(sup_a, clock_a, source_a, 20.0)
++    assert evt_a is not None and supervision.validate_supervision_event(evt_a)
++
++    session_a = _session("shared-session-key", profile_a)
++    session_b = _session("shared-session-key", profile_b)
++    monkeypatch.setattr(server, "_sessions", {"sid-a": session_a, "sid-b": session_b})
++    registry = _registry()
++    fmt = lambda _evt: "WORKER CHECK-IN: alpha is moving"
++
++    assert server._session_owns_notification_event("sid-a", session_a, evt_a) is True
++    assert server._session_owns_notification_event("sid-b", session_b, evt_a) is False
++    # B cannot claim the parked event.
++    assert notification_park.claim(
++        lambda e: server._session_owns_notification_event("sid-b", session_b, e)) == []
++
++    # B sees A's valid check-in, must park rather than deliver/drop it.
++    assert server._notif_handle_event(
++        "sid-b", session_b, evt_a, set(), registry, fmt, None) is True
++    assert submissions == []
++    assert notification_park.parked() == [evt_a]
++
++    claimed = notification_park.claim(
++        lambda e: server._session_owns_notification_event("sid-a", session_a, e))
++    assert claimed == [evt_a]
++    assert server._notif_handle_event(
++        "sid-a", session_a, evt_a, set(), registry, fmt, None, owned=True) is True
++    assert [sid for sid, _text, _kw in submissions] == ["sid-a"]
++    assert "WORKER CHECK-IN" in submissions[0][1]
++    assert session_b["running"] is False
++
++
++def test_desktop_park_keeps_one_pending_check_in_and_drops_removed_parked_event(tmp_path, monkeypatch, _isolated_tui):
++    submissions = _isolated_tui
++    profile = str(tmp_path / "profile-a")
++    source = [_source("shared-session-key", "parent-a", profile)]
++    monkeypatch.setattr(supervision, "_default_list_workers", lambda: list(source))
++    sup, clock = _make_supervisor(source)
++    sup.tick()
++    first = _emit(sup, clock, source, 10.0)
++    second = _emit(sup, clock, source, 25.0)
++    assert first is not None and second is not None and first is not second
++
++    assert notification_park.park(first) is True
++    assert notification_park.park(second) is True
++    assert notification_park.parked() == [second], "same owner refresh replaces, never piles up"
++
++    # Parked event that becomes stale is rejected and eventually dropped at delivery, never revived.
++    staleness = _emit(sup, clock, source, 40.0)
++    source[0]["status"] = "completed"
++    assert notification_park.park(staleness) is False
++    assert notification_park.parked() == [second]
++
++    session = _session("shared-session-key", profile)
++    registry = _registry()
++    claimed = notification_park.claim(lambda e: e is second)
++    assert claimed == [second]
++    notification_park.unhold(claimed)
++    server._notif_handle_event("sid-a", session, second, set(), registry,
++                               lambda _evt: "WORKER CHECK-IN: alpha", None, owned=True)
++    assert submissions == []
++    assert notification_park.parked() == []
++
++
++def test_default_pending_probe_sees_desktop_park_and_refreshes_in_place(tmp_path, monkeypatch):
++    profile = str(tmp_path / "profile-a")
++    source = [_source("shared-session-key", "parent-a", profile)]
++    monkeypatch.setattr(supervision, "_default_list_workers", lambda: list(source))
++    clock = _Clock(0)
++    sup = supervision.WorkerSupervisor(
++        clock=clock, list_workers=lambda: list(source),
++        enqueue=process_registry.completion_queue.put, interval=INTERVAL)
++    sup.tick()
++    clock.advance(INTERVAL)
++    source[0]["seconds_since_progress"] = 5.0
++    first = sup.tick()[0]
++    while not process_registry.completion_queue.empty():
++        process_registry.completion_queue.get_nowait()
++    assert notification_park.park(first) is True
++
++    clock.advance(INTERVAL)
++    source[0]["seconds_since_progress"] = 9.0
++    assert sup.tick() == [], "a parked check-in is still pending; no second event is emitted"
++    assert notification_park.parked() == [first]
++    assert first["check_at"] == 2 * INTERVAL
++    assert first["workers"][0]["progress_age_seconds"] == 9.0
+diff --git a/tests/hermes_cli/test_worker_supervision_scope_lifecycle.py b/tests/hermes_cli/test_worker_supervision_scope_lifecycle.py
+new file mode 100644
+index 0000000000..e92ef69f2b
+--- /dev/null
++++ b/tests/hermes_cli/test_worker_supervision_scope_lifecycle.py
+@@ -0,0 +1,112 @@
++"""SC7 CLI delivery guard: stale/foreign worker check-ins never enter the pending prompt."""
++from __future__ import annotations
++
++import queue
++
++import pytest
++
++from agent.subagents import supervision
++from hermes_constants import hermes_home_key, reset_hermes_home_key_cache
++from hermes_cli.cli_process_notifications import CLIProcessNotificationsMixin
++from terminal_backends.process_registry import process_registry
++from tests.agent.subagents.test_worker_supervision import INTERVAL, _Clock, _record
++
++
++class _CLI(CLIProcessNotificationsMixin):
++    def __init__(self, session_id: str):
++        self.session_id = session_id
++        self._pending_input = queue.Queue()
++
++    def _background_notifications_suppressed(self) -> bool:
++        return False
++
++
++def _record_for(route: str, sid: str, profile: str, delegation_id: str = "d-cli"):
++    return _record(delegation_id, owner={
++        "session_key": route, "parent_session_id": sid, "origin_ui_session_id": "ui-cli",
++    }, progress=0.0, scope={"backend": "orchestra", "owner_sid": sid, "profile_home": profile})
++
++
++def _events_for(source, count: int):
++    clock = _Clock(0)
++    sup = supervision.WorkerSupervisor(
++        clock=clock, list_workers=lambda: list(source), enqueue=lambda _e: None,
++        interval=INTERVAL, pending_probe=lambda _e: False)
++    sup.tick()
++    out = []
++    for index in range(count):
++        clock.advance(INTERVAL)
++        source[0]["seconds_since_progress"] = float(10 * (index + 1))
++        emitted = sup.tick()
++        assert len(emitted) == 1
++        out.append(emitted[0])
++    return out
++
++
++@pytest.fixture(autouse=True)
++def _clean_cli_queue(monkeypatch):
++    supervision.clear_supervision()
++    reset_hermes_home_key_cache()
++    while not process_registry.completion_queue.empty():
++        process_registry.completion_queue.get_nowait()
++    monkeypatch.setattr("hermes_cli.gateway_tools_notify.gateway_store", lambda _self: None)
++    monkeypatch.setattr(process_registry, "restore_completions", lambda: 0)
++    yield
++    supervision.clear_supervision()
++    reset_hermes_home_key_cache()
++    while not process_registry.completion_queue.empty():
++        process_registry.completion_queue.get_nowait()
++
++
++def test_cli_same_sid_profiles_never_claim_or_display_foreign_check_in(tmp_path, monkeypatch):
++    profile_a, profile_b = tmp_path / "profile-a", tmp_path / "profile-b"
++    profile_a.mkdir()
++    profile_b.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(profile_a))
++    route, sid = "shared-cli-session-key", "shared-cli-sid"
++    source_a = [_record_for(route, sid, str(profile_a), "d-cli-a")]
++    source_b = [_record_for(route, sid, str(profile_b), "d-cli-b")]
++    monkeypatch.setattr(supervision, "_default_list_workers", lambda: [*source_a, *source_b])
++    evt_a, evt_a2 = _events_for(source_a, 2)
++    evt_b = _events_for(source_b, 1)[0]
++
++    cli = _CLI(route)
++    assert cli._owns_process_notification(evt_a) is True
++    assert cli._owns_process_notification(evt_b) is False
++
++    process_registry.completion_queue.put(evt_a)
++    process_registry.completion_queue.put(evt_b)
++    cli._drain_process_notifications("cli-test")
++    assert cli._pending_input.qsize() == 1, "only the owning profile's check-in is displayed"
++    rendered = cli._pending_input.get_nowait()
++    assert "WORKER CHECK-IN" in str(rendered)
++    assert list(process_registry.completion_queue.queue) == [evt_b], "foreign check-in remains for its owner"
++
++    # Captured workers end after this check-in was queued: drain drops it without a prompt.
++    source_a[0]["status"] = "completed"
++    process_registry.completion_queue.put(evt_a2)
++    cli._drain_process_notifications("cli-test")
++    assert cli._pending_input.qsize() == 0
++    assert list(process_registry.completion_queue.queue) == [evt_b]
++
++
++def test_quiet_cli_guard_skips_stale_worker_check_in(tmp_path, monkeypatch):
++    from hermes_cli import quiet_single_query
++
++    profile_a = tmp_path / "profile-a"
++    profile_a.mkdir()
++    monkeypatch.setenv("HERMES_HOME", str(profile_a))
++    route, sid = "quiet-cli-session-key", "quiet-cli-sid"
++    source = [_record_for(route, sid, str(profile_a), "d-quiet")]
++    monkeypatch.setattr(supervision, "_default_list_workers", lambda: list(source))
++    evt = _events_for(source, 1)[0]
++    source[0]["status"] = "completed"
++    process_registry.completion_queue.put(evt)
++    monkeypatch.setattr(process_registry, "wait_for_pending_completions",
++                        lambda *a, **k: {"timed_out": False})
++    turns = []
++    quiet_single_query.continue_quiet_notify_completions(
++        route, lambda text: turns.append(text) or "ok", owns_event=lambda _evt: True,
++        max_rounds=1, linger_budget=0)
++    assert turns == []
++    assert process_registry.completion_queue.empty()

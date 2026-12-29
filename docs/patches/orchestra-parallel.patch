@@ -1,0 +1,273 @@
+diff --git a/agent/subagents/bound_start.py b/agent/subagents/bound_start.py
+index 4e251bb26bac0f4421ace8c29f1c03e5a180d404..c2901992827067a0ce45cc9c7f7f27f80a89f6d3 100644
+--- a/agent/subagents/bound_start.py
++++ b/agent/subagents/bound_start.py
+@@ -35,6 +35,7 @@ class BoundChildStart:
+     commit: Callable[[tuple[str, str, str], float], bool] | None = field(repr=False)
+     outcome: BoundChildOutcome | None = field(default=None, repr=False, compare=False)
+     guard_basalt: bool = field(default=False, repr=False, compare=False)
++    alias_parallel: int | None = field(default=None, repr=False, compare=False)
+     _lock: Lock = field(default_factory=Lock, init=False, repr=False)
+ 
+     def refusal(self, child, parent=None) -> str | None:
+diff --git a/agent/subagents/child_run.py b/agent/subagents/child_run.py
+index 3ac5eed91025dccad32749f6faa37171cb9d0fe1..eae7b3cdb4a47fcf2bd7f7a1652148a93cf1f659 100644
+--- a/agent/subagents/child_run.py
++++ b/agent/subagents/child_run.py
+@@ -959,6 +959,7 @@ class _ChildRun:
+     parent_reads_snapshot: list = field(default_factory=list)
+     deferred_future: Any = None
+     outcome_future: Any = field(default=None, init=False, repr=False)
++    slot_release: Any = field(default=None, init=False, repr=False)
+     turn_exit_reason: Optional[str] = None  # the child turn's own exit reason (who stopped it)
+     final_entry: Optional[dict[str, Any]] = None
+ 
+@@ -1141,7 +1142,7 @@ class _ChildRun:
+                 )
+ 
+         future = executor.submit(contextvars.copy_context().run, _run_with_thread_capture)
+-        if bound_child_observer(child) is not None:
++        if self.slot_release is not None or bound_child_observer(child) is not None:
+             self.outcome_future = future
+         # One wait covers both ways out: the worker finishing, or the heartbeat's stale verdict.
+         # Without the second, a worker wedged after its final answer holds a finite (-Q / Bot Chat
+@@ -1364,16 +1365,22 @@ class _ChildRun:
+ 
+         # All session/task cleanup must finish before the same IDs can be reused by continue.
+         def finish():
+-            self.close_resources()
+-            with _quiet("Durable subagent stop record failed: %s"):
+-                from agent.subagents.resumable import record_stop, release_unstarted
+-                record_stop(self, self.final_entry)
+-                release_unstarted(child)  # a continue that failed before record_start: its claim goes back
+-            if self.subagent_id:
+-                _mark_subagent_resumable(self.subagent_id, retained)
++            try:
++                self.close_resources()
++                with _quiet("Durable subagent stop record failed: %s"):
++                    from agent.subagents.resumable import record_stop, release_unstarted
++                    record_stop(self, self.final_entry)
++                    release_unstarted(child)  # a continue that failed before record_start: its claim goes back
++                if self.subagent_id:
++                    _mark_subagent_resumable(self.subagent_id, retained)
++            finally:
++                if self.slot_release is not None:
++                    self.slot_release()
+ 
+         if close_deferred:
+             _defer_close_after_timeout(child, self.deferred_future, cleanup=finish)
++        elif self.slot_release is not None and self.outcome_future is not None and not self.outcome_future.done():
++            _defer_close_after_timeout(child, self.outcome_future, cleanup=finish)
+         else:
+             finish()
+ 
+diff --git a/agent/subagents/routes.py b/agent/subagents/routes.py
+index a4308f95c83c5169307cf8ca1ebfcb23d28f99b1..9f8f95d8f56a995508a34b404e7a3e2f23f767e9 100644
+--- a/agent/subagents/routes.py
++++ b/agent/subagents/routes.py
+@@ -427,14 +427,19 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False):
+         refusal = document["refusal"]
+         if type(refusal) is str and refusal == "admission_limit":
+             raise DelegationRouteError("The delegation backend refused a bound start (admission_limit).")
+-    if document is None or document.keys() != set(_BOUND_PROPOSAL_FIELDS):
++    required = set(_BOUND_PROPOSAL_FIELDS)
++    keys = document.keys() if document is not None else ()
++    has_slots = backend == "orchestra" and keys == required | {"parallel"}
++    if keys != required and not has_slots:
+         raise DelegationRouteError("Invalid bound-start proposal from the delegation backend.")
+     revision, role, alias, selector, model, effort = (document[k] for k in _BOUND_PROPOSAL_FIELDS)
++    parallel = document["parallel"] if has_slots else None
+     if (type(revision) is not int or not 0 <= revision < 2**63
+             or type(role) is not str or not 1 <= len(role) <= 48
+             or type(alias) is not str or not _BOUND_ALIAS_RE.fullmatch(alias)
+             or not is_canonical_named_selector(selector)
+             or type(model) is not str or not 1 <= len(model) <= 192
++            or (has_slots and (type(parallel) is not int or not 0 <= parallel <= 1_000_000))
+             or (effort is not None and (type(effort) is not str or effort not in ("none", *VALID_REASONING_EFFORTS)))):
+         raise DelegationRouteError("Invalid bound-start proposal from the delegation backend.")
+     if lookup(selector) != {"status": "named", "selector": selector}:
+@@ -500,7 +505,8 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False):
+ 
+     return TaskRoute({"provider": "custom", "model": model}, {}, reasoning_effort=effort, label=alias,
+                      backend=backend, allow_continuation=False,
+-                     bound_start=BoundChildStart(binding, commit, observer, guard_basalt=guard_basalt))
++                     bound_start=BoundChildStart(binding, commit, observer, guard_basalt=guard_basalt,
++                                                alias_parallel=parallel))
+ 
+ @contextlib.contextmanager
+ def _named_provider_lookup_scope():
+diff --git a/agent/subagents/session_slots.py b/agent/subagents/session_slots.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6fc2db9f53e8be9ced237d4cc807c19053ec14b3
+--- /dev/null
++++ b/agent/subagents/session_slots.py
+@@ -0,0 +1,56 @@
++"""Process-local leases for concurrent workers in a Hermes conversation tree."""
++
++from threading import Lock
++
++from hermes_constants import hermes_home_key, reset_hermes_home_override, set_hermes_home_override
++
++PARALLEL_SLOTS_V1 = True
++_LOCK = Lock()
++_ACTIVE = {}
++
++
++def session_scope(parent):
++    from agent.prompt_cache_scope import conversation_id
++
++    # Stamp at construction so nested and profile-routed descendants keep the
++    # owning root, even after a weak parent reference dies or a transcript rotates.
++    inherited = getattr(parent, "_delegate_slot_scope", None)
++    if isinstance(inherited, tuple):
++        return inherited
++    root = conversation_id(parent)
++    return (hermes_home_key(), root) if root else None
++
++
++def reserve(scope, binding=None, alias_limit=None):
++    """Return (release, refusal); no slot is owned if refused."""
++    if scope is None:
++        return None, "Could not identify the Hermes session for this worker."
++    from agent.subagents.config import _get_max_concurrent_children
++
++    home, _ = scope
++    # The session owner, not a nested profile route, supplies the total limit.
++    override = set_hermes_home_override(home)
++    try:
++        session_limit = _get_max_concurrent_children()
++    finally:
++        reset_hermes_home_override(override)
++    identity = (hermes_home_key(), binding.selector, binding.model) if alias_limit is not None else None
++    token = object()
++    with _LOCK:
++        workers = _ACTIVE.get(scope, {})
++        if alias_limit and sum(worker == identity for worker in workers.values()) >= alias_limit:
++            return None, "Orchestra alias has reached its simultaneous worker limit."
++        if len(workers) >= session_limit:
++            return None, "Hermes session has reached its simultaneous worker limit."
++        workers[token] = identity
++        _ACTIVE[scope] = workers
++
++    def release():
++        with _LOCK:
++            current = _ACTIVE.get(scope)
++            if current is not None:
++                current.pop(token, None)
++                if not current:
++                    del _ACTIVE[scope]
++
++    return release, None
+diff --git a/agent/subagents/spawn.py b/agent/subagents/spawn.py
+index b2b6066a34a0e0cbda7a20bbe5556f564466697a..6218a00cc6d5eb8012ba2dafa0a84d8c8c95211e 100644
+--- a/agent/subagents/spawn.py
++++ b/agent/subagents/spawn.py
+@@ -38,6 +38,7 @@ from agent.subagents.config import (
+ )
+ from agent.subagents.batch import _Batch, _announce_batch, _capture_origin, _run_batch, _settle_refused_transcripts
+ from agent.subagents.bound_start import BoundChildStart
++from agent.subagents.session_slots import reserve as reserve_session_slot, session_scope
+ from agent.subagents.progress import (
+     SUBAGENT_FAILURE_STATUSES, _build_child_progress_callback,
+     _build_child_system_prompt, _clean_error_text, _emit_parent_console, _quiet, _resolve_workspace_hint,
+@@ -395,6 +396,7 @@ def _build_child_agent(
+     # Plugins see one conversation per delegation tree.
+     from agent.prompt_cache_scope import conversation_id, sibling_cache_scope
+     child._inherited_conversation_id = conversation_id(parent_agent)
++    child._delegate_slot_scope = session_scope(parent_agent)
+     child._delegate_context = context  # rides the first user turn, not the system prompt
+     child._inherited_cache_scope = sibling_cache_scope(parent_agent)
+     child._subagent_id, child._parent_subagent_id = subagent_id, parent_subagent_id
+@@ -482,6 +484,14 @@ def _run_single_child(
+         _safe_progress(child_progress_cb, "subagent.start", preview=goal)
+         run.seed_workspace()
+         refused = refused_start(child)  # the parent's stop won, or it could not be checked
++        if refused is None:
++            scope = getattr(child, "_delegate_slot_scope", None) or session_scope(parent_agent)
++            gate = bound_start if type(bound_start) is BoundChildStart else None
++            alias_limit = gate.alias_parallel if gate is not None else None
++            if scope is not None or alias_limit is not None:
++                run.slot_release, reason = reserve_session_slot(scope, gate.binding if gate else None, alias_limit)
++                if reason is not None:
++                    refused = "error", reason
+         if refused is None and bound_start is not None:
+             if type(bound_start) is not BoundChildStart:
+                 refused = "error", "Bound child start has no valid host admission."
+diff --git a/tests/hermes_cli/test_orchestra_parallel.py b/tests/hermes_cli/test_orchestra_parallel.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..83128ec56df11ffdb30b32fe19b330a8cc8bbab1
+--- /dev/null
++++ b/tests/hermes_cli/test_orchestra_parallel.py
+@@ -0,0 +1,72 @@
++"""Concurrent admission accounting at the host boundary."""
++from concurrent.futures import ThreadPoolExecutor
++from contextlib import ExitStack
++from threading import Barrier
++from types import SimpleNamespace
++import unittest
++from unittest.mock import patch
++from uuid import uuid4
++
++from agent.subagents.session_slots import reserve, session_scope
++from hermes_constants import hermes_home_key
++
++
++class OrchestraParallelTests(unittest.TestCase):
++    def setUp(self):
++        self.scope = (hermes_home_key(), uuid4().hex)
++        self.qwen = SimpleNamespace(selector="custom:fixture", model="Qwen4")
++        self.enterContext(patch("agent.subagents.config._get_max_concurrent_children", return_value=2))
++
++    def test_concurrent_siblings_cannot_both_claim_one_alias_slot(self):
++        start = Barrier(2, timeout=5)
++
++        def contend():
++            start.wait()
++            return reserve(self.scope, self.qwen, 1)
++
++        with ThreadPoolExecutor(max_workers=2) as pool:
++            results = [pool.submit(contend) for _ in range(2)]
++            results = [result.result(timeout=6) for result in results]
++        with ExitStack() as release_all:
++            for release, _ in results:
++                if release is not None:
++                    release_all.callback(release)
++            self.assertEqual(1, sum(release is not None for release, _ in results))
++            self.assertEqual(1, sum(reason is not None and 'alias' in reason for _, reason in results))
++
++    def test_ordinary_and_bound_workers_share_one_session_total(self):
++        release_ordinary, reason = reserve(self.scope)
++        self.assertIsNone(reason)
++        self.addCleanup(release_ordinary)
++        release_bound, reason = reserve(self.scope, self.qwen, 0)
++        self.assertIsNone(reason)
++        self.addCleanup(release_bound)
++        release, reason = reserve(self.scope)
++        self.assertIsNone(release)
++        self.assertIn('session', reason)
++        release_ordinary()
++        replacement, reason = reserve(self.scope, self.qwen, 0)
++        self.assertIsNone(reason)
++        self.addCleanup(replacement)
++        release_ordinary()  # A late duplicate cleanup cannot release the replacement.
++        release, reason = reserve(self.scope)
++        self.assertIsNone(release)
++        self.assertIn('session', reason)
++
++    def test_descendant_keeps_root_after_intermediate_parent_disappears(self):
++        root = SimpleNamespace(session_id=self.scope[1])
++        scope = session_scope(root)
++        self.assertEqual(self.scope, scope)
++        descendant = SimpleNamespace(session_id='physical-worker-id', _delegate_slot_scope=scope)
++        del root
++        self.assertEqual(self.scope, session_scope(descendant))
++
++    def test_rebuilt_agent_with_same_session_id_shares_existing_slot(self):
++        original = SimpleNamespace(session_id=self.scope[1])
++        release, reason = reserve(session_scope(original), self.qwen, 1)
++        self.assertIsNone(reason)
++        self.addCleanup(release)
++        rebuilt = SimpleNamespace(session_id=self.scope[1])
++        again, reason = reserve(session_scope(rebuilt), self.qwen, 1)
++        self.assertIsNone(again)
++        self.assertIn('alias', reason)

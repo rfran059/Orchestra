@@ -1,0 +1,13 @@
+{
+  "schema": "orchestra.mode-budget-plan.v1",
+  "mode": "lean",
+  "limits": {
+    "read_set_words": 2000,
+    "worker_card_words": 300
+  },
+  "read_set": [
+    "AGENTS.md",
+    "docs/goal-contract.md"
+  ],
+  "worker_card": "Load the goal contract, review the next pending criterion, fix failures at the source, and record fresh evidence before claiming completion."
+}

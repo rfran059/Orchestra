@@ -1,0 +1,493 @@
+diff --git a/agent/subagents/bound_start.py b/agent/subagents/bound_start.py
+index 37a1fe9..0e9c932 100644
+--- a/agent/subagents/bound_start.py
++++ b/agent/subagents/bound_start.py
+@@ -42,7 +42,7 @@ class BoundChildStart:
+     binding: DirectNamedChildBinding
+     commit: Callable[[tuple[str, str, str], float], bool] | None = field(repr=False)
+     outcome: BoundChildOutcome | None = field(default=None, repr=False, compare=False)
+-    guard_basalt: bool = field(default=False, repr=False, compare=False)
++    resident_endpoint: tuple[str, str, int] | None = field(default=None, repr=False, compare=False)
+     alias_parallel: int | None = field(default=None, repr=False, compare=False)
+     orchestra: bool = field(default=False, repr=False, compare=False)
+     provider_guard: ProviderGuard | None = field(default=None, repr=False, compare=False)
+@@ -76,10 +76,10 @@ class BoundChildStart:
+             if self.outcome is None or not self.outcome.attach_release(release):
+                 release()
+                 return "Orchestra worker could not hold its provider reservation."
+-        if self.guard_basalt:
++        if self.resident_endpoint is not None:
+             from agent.subagents.orchestra_basalt import probe_refusal, reserve
+ 
+-            release, reason = reserve(self.binding.model, parent)
++            release, reason = reserve(self.resident_endpoint, self.binding.model, parent)
+             if reason is not None:
+                 return reason
+             if self.outcome is None or not self.outcome.attach_release(release):
+diff --git a/agent/subagents/orchestra_basalt.py b/agent/subagents/orchestra_basalt.py
+index 0a29cdd..09bc010 100644
+--- a/agent/subagents/orchestra_basalt.py
++++ b/agent/subagents/orchestra_basalt.py
+@@ -1,4 +1,5 @@
+-"""Host-only reachability and residency for Orchestra's custom:basalt workers."""
++"""Host-only residency for explicitly registered Basalt endpoints."""
++from collections.abc import Mapping
+ from ipaddress import ip_address
+ import json
+ from threading import BoundedSemaphore, Lock
+@@ -9,7 +10,6 @@ import httpx
+ 
+ from agent.deadline import run_bounded_sync
+ 
+-SELECTOR = 'custom:basalt'
+ PROOF = 'orchestra-basalt-residency-v1'
+ _BUSY = 'Basalt is already serving another model for active work. Choose the same model or a hosted alias.'
+ _UNAVAILABLE = 'Basalt is unavailable. Start or reconnect Basalt, or choose a hosted alias.'
+@@ -18,13 +18,68 @@ _ACTIVE = {}
+ _PROBES = BoundedSemaphore(4)
+ _TIMEOUT = 1.0
+ _MAX_BODY = 256 * 1024
++GENERIC_PROOF = 'orchestra-resident-engine-generic-v1'
++_INVALID_REGISTRY = 'Invalid Orchestra resident engine configuration; no child was started.'
++
++
++def endpoint_identity(base_url):
++    """Canonical loopback origin, shared by status, bound routes and live ancestors.
++
++    Ignore the path when identifying contention; the probe still rejects a base
++    path the adapter cannot enforce. Do not resolve DNS or use credentials.
++    """
++    if not isinstance(base_url, str) or not base_url:
++        return None
++    try:
++        url = urlsplit(base_url)
++        host, port = url.hostname, url.port
++        if url.scheme not in ('http', 'https') or port == 0 or host is None or '%' in host:
++            return None
++        if host in ('localhost', 'localhost.', '127.0.0.1', '::1'):
++            host = 'loopback'  # localhost can reach either address family.
++        else:
++            address = ip_address(host)
++            if not address.is_loopback:
++                return None
++            host = 'loopback' if address == ip_address('::1') else str(address)
++        return url.scheme, host, port or (443 if url.scheme == 'https' else 80)
++    except ValueError:
++        return None
++
++
++def registered_endpoints(config):
++    """Read the trusted host registry, never a selector, proposal or status payload."""
++    backends = config.get('backends') if isinstance(config, Mapping) else None
++    orchestra = backends.get('orchestra') if isinstance(backends, Mapping) else None
++    if not isinstance(orchestra, Mapping) or 'resident_engines' not in orchestra:
++        return None
++    registry = orchestra['resident_engines']
++    if not isinstance(registry, Mapping) or len(registry) > 64:
++        raise ValueError(_INVALID_REGISTRY)
++    endpoints = set()
++    for base_url, adapter in registry.items():
++        if type(base_url) is not str or len(base_url) > 2048:
++            raise ValueError(_INVALID_REGISTRY)
++        identity = endpoint_identity(base_url)
++        if identity is None or type(adapter) is not str or adapter != 'basalt':
++            raise ValueError(_INVALID_REGISTRY)
++        try:
++            _addresses(base_url)
++        except ValueError:
++            raise ValueError(_INVALID_REGISTRY) from None
++        if identity in endpoints:
++            raise ValueError(_INVALID_REGISTRY)
++        endpoints.add(identity)
++    return frozenset(endpoints)
+ 
+ 
+ def _addresses(base_url):
+     """Pin network destinations to literals. Never look a hostname up via DNS."""
+     url = urlsplit(base_url)
+     port = url.port
+-    if (url.scheme not in ('http', 'https') or url.path.rstrip('/') not in ('', '/v1')
++    if (not base_url.isascii() or any(ord(char) <= 32 or ord(char) == 127 for char in base_url)
++            or any(char in base_url for char in '?#\\')
++            or url.scheme not in ('http', 'https') or url.path.rstrip('/') not in ('', '/v1')
+             or url.username is not None or url.query or url.fragment or port == 0):
+         raise ValueError('invalid local endpoint')
+     host = url.hostname
+@@ -93,24 +148,28 @@ def probe_refusal(binding):
+     return None
+ 
+ 
+-def reserve(model, parent):
++def reserve(identity, model, parent):
+     """Hold a model ID until this worker actually unwinds, not until a waiter returns."""
+     visited = set()
+     while parent is not None and id(parent) not in visited:
+         visited.add(id(parent))
+-        if SELECTOR in (getattr(parent, 'requested_provider', None), getattr(parent, 'provider', None)):
+-            if getattr(parent, 'model', None) != model:
+-                return None, _BUSY
++        client_url = getattr(getattr(parent, 'client', None), 'base_url', None)
++        parent_url = str(client_url) if client_url else getattr(parent, 'base_url', None)
++        if endpoint_identity(parent_url) == identity and getattr(parent, 'model', None) != model:
++            return None, _BUSY
+         ref = getattr(parent, '_delegate_parent_ref', None)
+         parent = ref() if isinstance(ref, weakref.ReferenceType) else None
+     token = object()
+     with _LOCK:
+-        if any(resident != model for resident in _ACTIVE.values()):
++        residents = _ACTIVE.setdefault(identity, {})
++        if any(resident != model for resident in residents.values()):
+             return None, _BUSY
+-        _ACTIVE[token] = model
++        residents[token] = model
+ 
+     def release():
+         with _LOCK:
+-            _ACTIVE.pop(token, None)
++            residents.pop(token, None)
++            if not residents and _ACTIVE.get(identity) is residents:
++                del _ACTIVE[identity]
+ 
+     return release, None
+diff --git a/agent/subagents/routes.py b/agent/subagents/routes.py
+index 1d0170d..06cf59b 100644
+--- a/agent/subagents/routes.py
++++ b/agent/subagents/routes.py
+@@ -364,6 +364,15 @@ def bound_start_required(config, backend):
+     backends = config.get("backends")
+     entry = backends.get(backend) if isinstance(backends, Mapping) else None
+     if not isinstance(entry, Mapping) or "admission_protocol" not in entry:
++        if backend == "orchestra":
++            from agent.subagents.orchestra_basalt import registered_endpoints
++
++            try:
++                requires_guard = registered_endpoints(config)
++            except ValueError as exc:
++                raise DelegationRouteError(str(exc)) from None
++            if requires_guard:
++                raise DelegationRouteError("Orchestra resident engines require bound-start admission.")
+         return False
+     if entry["admission_protocol"] != "bound-start-v1":
+         raise DelegationRouteError("Unknown delegation admission protocol; no child was started.")
+@@ -457,10 +466,19 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False):
+         document["provider_guard"] = {"check_availability": check, "limit": limit}
+     if lookup(selector) != {"status": "named", "selector": selector}:
+         raise DelegationRouteError("Bound child requires a proven named declaration.")
+-    binding = bind_direct_named_child(load_config(), selector, model)
++    config = load_config()
++    binding = bind_direct_named_child(config, selector, model)
+     attempt_id = uuid4().hex
+     observer = None
+-    guard_basalt = orchestra and selector == "custom:basalt"
++    resident_endpoint = None
++    endpoints = None
++    if orchestra:
++        from agent.subagents.orchestra_basalt import endpoint_identity, registered_endpoints
++
++        endpoints = registered_endpoints(config.get("delegation"))
++        identity = endpoint_identity(binding.base_url)
++        if endpoints is not None and identity in endpoints:
++            resident_endpoint = identity
+     audit_outcome = observe and getattr(invoke, "supports_outcome", False) is True
+ 
+     def valid_receipt(receipt, *, newly_recorded):
+@@ -509,10 +527,14 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False):
+             if audit_outcome:
+                 method = "commit_bound_start_observed_v1"
+         evidence = list(attestation)
+-        if guard_basalt:
++        if resident_endpoint is not None:
+             from agent.subagents.orchestra_basalt import PROOF
+ 
+             evidence.append(PROOF)
++        elif endpoints is not None:
++            from agent.subagents.orchestra_basalt import GENERIC_PROOF
++
++            evidence.append(GENERIC_PROOF)
+         if provider_guard is not None:
+             evidence.append(PROVIDER_GUARD_PROOF)
+         receipt = invoke(method, document, attempt_id, evidence, deadline=deadline)
+@@ -520,7 +542,7 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False):
+ 
+     return TaskRoute({"provider": "custom", "model": model}, {}, reasoning_effort=effort, label=alias,
+                      backend=backend, allow_continuation=False,
+-                     bound_start=BoundChildStart(binding, commit, observer, guard_basalt=guard_basalt,
++                     bound_start=BoundChildStart(binding, commit, observer, resident_endpoint=resident_endpoint,
+                                                 alias_parallel=parallel, orchestra=orchestra,
+                                                 provider_guard=provider_guard))
+ 
+diff --git a/agent/subagents/spawn.py b/agent/subagents/spawn.py
+index 6218a00..8809076 100644
+--- a/agent/subagents/spawn.py
++++ b/agent/subagents/spawn.py
+@@ -501,7 +501,7 @@ def _run_single_child(
+                             or getattr(child, "_interrupt_requested", False) is True)
+ 
+                 if not stopped():
+-                    reason = (bound_start.refusal(child, parent_agent) if bound_start.guard_basalt
++                    reason = (bound_start.refusal(child, parent_agent) if bound_start.resident_endpoint is not None
+                               else bound_start.refusal(child))
+                     if reason is not None:
+                         refused = "error", reason
+diff --git a/tests/hermes_cli/test_orchestra_basalt.py b/tests/hermes_cli/test_orchestra_basalt.py
+index 5b5b8db..f35ce0b 100644
+--- a/tests/hermes_cli/test_orchestra_basalt.py
++++ b/tests/hermes_cli/test_orchestra_basalt.py
+@@ -75,17 +75,18 @@ class OrchestraBasaltTests(unittest.TestCase):
+             self.assertIn('exact model', basalt.probe_refusal(binding(url)))
+ 
+     def test_siblings_and_nested_different_models_cannot_swap(self):
+-        one, err = basalt.reserve('Qwen4', None)
++        endpoint = basalt.endpoint_identity('http://127.0.0.1:1/v1')
++        one, err = basalt.reserve(endpoint, 'Qwen4', None)
+         self.assertIsNone(err)
+         self.addCleanup(one)
+-        two, err = basalt.reserve('Qwen4', None)
++        two, err = basalt.reserve(endpoint, 'Qwen4', None)
+         self.assertIsNone(err)
+         self.addCleanup(two)
+-        self.assertIn('another model', basalt.reserve('Glimmer', None)[1])
++        self.assertIn('another model', basalt.reserve(endpoint, 'Glimmer', None)[1])
+         one()
+-        self.assertIn('another model', basalt.reserve('Nemo', None)[1])
++        self.assertIn('another model', basalt.reserve(endpoint, 'Nemo', None)[1])
+         two()
+-        new, err = basalt.reserve('Glimmer', None)
++        new, err = basalt.reserve(endpoint, 'Glimmer', None)
+         self.assertIsNone(err)
+         self.addCleanup(new)
+ 
+@@ -93,15 +94,16 @@ class OrchestraBasaltTests(unittest.TestCase):
+             pass
+ 
+         local = Agent()
+-        local.requested_provider, local.model = 'custom:basalt', 'Glimmer'
++        local.base_url, local.model = 'http://localhost:1/v1/', 'Glimmer'
+         hosted = Agent()
+         hosted.requested_provider, hosted.model = 'custom:hosted', 'some-api-model'
+         hosted._delegate_parent_ref = weakref.ref(local)
+         new()
+-        self.assertIn('another model', basalt.reserve('Nemo', hosted)[1])
++        self.assertIn('another model', basalt.reserve(endpoint, 'Nemo', hosted)[1])
+ 
+     def test_observer_holds_lease_until_conversation_unwinds(self):
+-        release, _ = basalt.reserve('Qwen4', None)
++        endpoint = basalt.endpoint_identity('http://127.0.0.1:1')
++        release, _ = basalt.reserve(endpoint, 'Qwen4', None)
+         self.addCleanup(release)
+         outcome = BoundChildOutcome(lambda _: None)
+         entered = threading.Event()
+@@ -119,11 +121,11 @@ class OrchestraBasaltTests(unittest.TestCase):
+         try:
+             self.assertTrue(entered.wait(3))
+             outcome.close()
+-            self.assertIn('another model', basalt.reserve('Nemo', None)[1])
++            self.assertIn('another model', basalt.reserve(endpoint, 'Nemo', None)[1])
+         finally:
+             stop.set()
+             worker.join(3)
+-        unlocked, err = basalt.reserve('Nemo', None)
++        unlocked, err = basalt.reserve(endpoint, 'Nemo', None)
+         self.assertIsNone(err)
+         self.addCleanup(unlocked)
+ 
+@@ -135,7 +137,8 @@ class OrchestraBasaltTests(unittest.TestCase):
+             bound.attestation = ('custom:basalt', model, 'chat_completions')
+             outcome = BoundChildOutcome(lambda _: None)
+             self.addCleanup(outcome.close)
+-            return BoundChildStart(bound, lambda proof, _: commits.append(proof) or True, outcome, guard_basalt=True)
++            return BoundChildStart(bound, lambda proof, _: commits.append(proof) or True, outcome,
++                                   resident_endpoint=basalt.endpoint_identity(url))
+ 
+         with patch.object(BoundChildStart, '_matches', return_value=True):
+             with server(status=503) as (url, reads):
+diff --git a/tests/hermes_cli/test_orchestra_resident_identity.py b/tests/hermes_cli/test_orchestra_resident_identity.py
+new file mode 100644
+index 0000000..13830c2
+--- /dev/null
++++ b/tests/hermes_cli/test_orchestra_resident_identity.py
+@@ -0,0 +1,184 @@
++"""Pinned host route/start/receipt checks with a disposable HTTP engine."""
++from contextlib import contextmanager
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++import json
++from threading import Thread
++from types import SimpleNamespace
++import unittest
++from unittest.mock import patch
++import weakref
++
++import httpx
++from openai import OpenAI
++
++from agent.subagents import routes
++from agent.subagents.orchestra_basalt import GENERIC_PROOF, PROOF
++from agent.transports.chat_completions import ChatCompletionsTransport
++
++KEY = 'disposable-residency-test'
++EXACT, OTHER = 'Exact/Case', 'Other/Model'
++
++
++@contextmanager
++def endpoint(**status_overrides):
++    wire = []
++    status = {'service': 'basalt', 'model': EXACT, 'activity': {'in_flight': 0},
++              'models': [{'id': model, 'status': {'value': 'loaded'}} for model in (EXACT, OTHER)]}
++    status.update(status_overrides)
++
++    class Handler(BaseHTTPRequestHandler):
++        def reply(self, body):
++            authenticated = self.headers.get('Authorization') == 'Bearer ' + KEY
++            data = json.dumps(body if authenticated else {}).encode()
++            self.send_response(200 if authenticated else 401)
++            self.send_header('Content-Type', 'application/json')
++            self.send_header('Content-Length', str(len(data)))
++            self.end_headers()
++            self.wfile.write(data)
++
++        def do_GET(self):
++            wire.append(self.path)
++            self.reply(status)
++
++        def do_POST(self):
++            self.connection.settimeout(2)
++            size = int(self.headers['Content-Length'])
++            if not 0 < size <= 16_384:
++                self.send_error(400)
++                return
++            model = json.loads(self.rfile.read(size))['model']
++            wire.append((self.path, model))
++            self.reply({'model': model, 'choices': [{'message': {'content': 'fixture'}}]})
++
++        def log_message(self, *_):
++            pass
++
++    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
++        thread = Thread(target=server.serve_forever, kwargs={'poll_interval': .02}, daemon=True)
++        thread.start()
++        try:
++            yield f'http://127.0.0.1:{server.server_port}', wire
++        finally:
++            server.shutdown()
++            thread.join(2)
++
++
++class Parent:
++    def __init__(self, base_url, selector, model=EXACT, parent=None):
++        self.base_url, self.requested_provider, self.model = base_url, selector, model
++        self._delegate_parent_ref = weakref.ref(parent) if parent else None
++
++
++class ResidentIdentityTests(unittest.TestCase):
++    def setUp(self):
++        self.config = {'providers': {}, 'delegation': {'backends': {'orchestra': {'resident_engines': {}}}}}
++        self.engines = self.config['delegation']['backends']['orchestra']['resident_engines']
++        self.commits = []
++        self.enterContext(patch('hermes_cli.runtime_provider.load_config', return_value=self.config))
++
++    def provider(self, name, url):
++        self.config['providers'][name] = {'base_url': url, 'api_key': KEY}
++
++    def start(self, name, model, parent=None, *, guard=False):
++        selector = f'custom:{name}'
++        proposal = {'revision': 1, 'role': 'scout', 'alias': name, 'selector': selector,
++                    'model': model, 'reasoning_effort': None}
++        if guard:
++            proposal['provider_guard'] = {'check_availability': False, 'limit': 1}
++
++        def invoke(method, *args, **kwargs):
++            if method == 'propose_bound_start':
++                return proposal
++            if method != 'commit_bound_start':
++                raise AssertionError(method)
++            _, attempt_id, evidence = args
++            self.commits.append(evidence)
++            return {'attempt_id': attempt_id, 'at': 1, 'newly_recorded': True}
++
++        gate = routes._bound_task_route('orchestra', invoke, {}, lambda s: {'status': 'named', 'selector': s}).bound_start
++        self.addCleanup(gate.outcome.close)
++        http_client = self.enterContext(httpx.Client(trust_env=False))
++        client = self.enterContext(OpenAI(api_key=KEY, base_url=gate.binding.base_url, timeout=2, max_retries=0,
++                                          http_client=http_client))
++        child = SimpleNamespace(client=client, provider='custom', requested_provider=selector, model=model,
++                                api_mode='chat_completions', api_key=KEY, _launch_api_key=KEY,
++                                _get_transport=ChatCompletionsTransport, acp_command=None, _fallback_chain=[],
++                                _credential_pool=None, request_overrides={}, _client_kwargs={})
++        refusal = gate.refusal(child, parent)
++        if refusal is None:
++            response = client.chat.completions.create(model=model, messages=[{'role': 'user', 'content': 'fixture'}])
++            self.assertEqual(model, response.model)
++        else:
++            gate.outcome.close()
++        return refusal, gate.outcome
++
++    def test_renamed_routes_share_residency_and_refuse_siblings_until_exit(self):
++        with endpoint() as (url, wire), endpoint() as (second, second_wire):
++            self.provider('wrapper', url + '/v1')
++            self.provider('second-route', url + '/v1/')
++            self.provider('independent', second + '/v1')
++            self.engines.update({url: 'basalt', second + '/v1': 'basalt'})
++            refusal, running = self.start('wrapper', EXACT, guard=True)
++            self.assertIsNone(refusal)
++            self.assertEqual([f'custom:wrapper', EXACT, 'chat_completions', PROOF,
++                              'orchestra-provider-guard-distinct-models-v1'], self.commits[0])
++            snapshot = list(wire), list(self.commits)
++            self.assertIn('another model', self.start('second-route', OTHER)[0] or '')
++            self.assertEqual(snapshot, (wire, self.commits))
++            self.assertIsNone(self.start('independent', OTHER)[0])
++            self.assertEqual(['/v1/status', ('/v1/chat/completions', OTHER)], second_wire)
++            running.close()
++            self.assertIsNone(self.start('second-route', OTHER)[0])
++            self.assertEqual(['/v1/status', ('/v1/chat/completions', EXACT), '/v1/status',
++                              ('/v1/chat/completions', OTHER)], wire)
++
++    def test_detects_parent_endpoint_through_nested_child_not_parent_name(self):
++        with endpoint() as (url, wire), endpoint() as (elsewhere, _):
++            self.provider('wrapper', url + '/v1')
++            self.engines[url + '/v1/'] = 'basalt'
++            resident = Parent(url.replace('127.0.0.1', 'localhost') + '/v1/', 'custom:renamed-parent')
++            nested = Parent(elsewhere, 'custom:basalt', parent=resident)
++            self.assertIn('another model', self.start('wrapper', OTHER, nested)[0] or '')
++            self.assertEqual(([], []), (wire, self.commits))
++            self.assertIsNone(self.start('wrapper', EXACT, nested)[0])
++
++    def test_legacy_name_is_generic_until_explicit_host_registration(self):
++        with endpoint() as (url, wire):
++            self.provider('basalt', url + '/v1')
++            self.assertIsNone(self.start('basalt', EXACT)[0])
++            self.assertEqual([['custom:basalt', EXACT, 'chat_completions', GENERIC_PROOF]], self.commits)
++            self.assertEqual([('/v1/chat/completions', EXACT)], wire)
++            self.engines[url] = 'basalt'
++            self.assertIsNone(self.start('basalt', EXACT)[0])
++            self.assertEqual(PROOF, self.commits[1][3])
++            self.assertEqual(['/v1/status', ('/v1/chat/completions', EXACT)], wire[1:])
++
++    def test_recognized_endpoint_cannot_skip_exact_paused_swap_or_external_check(self):
++        for changes, expected, model in [({}, 'exact model', EXACT.lower()), ({'paused': True}, 'paused', EXACT),
++                ({'swap': {'to': EXACT}}, 'another model', OTHER),
++                ({'activity': {'in_flight': 1}}, 'another model', OTHER),
++                ({'external_sleep': True}, 'paused', EXACT)]:
++            with self.subTest(changes=changes, model=model), endpoint(**changes) as (url, wire):
++                self.provider('wrapper', url + '/v1')
++                self.engines.clear()
++                self.engines[url] = 'basalt'
++                self.assertIn(expected, self.start('wrapper', model)[0] or '')
++                self.assertEqual(['/v1/status'], wire)
++                self.assertEqual([], self.commits)
++
++    def test_recognized_origin_with_unsupported_path_and_unknown_adapter_fail_closed(self):
++        with endpoint() as (url, wire):
++            self.provider('wrapper', url + '/alternate/v1')
++            self.engines[url] = 'basalt'
++            self.assertIn('loopback', self.start('wrapper', EXACT)[0] or '')
++            self.engines[url] = 'unrecognized'
++            with self.assertRaisesRegex(ValueError, 'resident engine'):
++                self.start('wrapper', EXACT)
++            self.assertEqual(([], []), (wire, self.commits))
++
++    def test_registered_engine_without_bound_start_refuses_before_legacy_routing(self):
++        with endpoint() as (url, wire):
++            self.engines[url] = 'basalt'
++            with self.assertRaisesRegex(ValueError, 'require bound-start admission'):
++                routes.bound_start_required(self.config['delegation'], 'orchestra')
++            self.assertEqual(([], []), (wire, self.commits))

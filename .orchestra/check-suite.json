@@ -1,0 +1,22 @@
+{
+  "schema": "orchestra.check-suite.v1",
+  "checks": [
+    {
+      "kind": "test",
+      "argv": ["python", "-B", "scripts/verify.py", "--require-react", "--require-api"],
+      "timeout": 2100,
+      "not_verified_exits": [2]
+    },
+    {"kind": "lint", "argv": ["git", "diff", "--check", "HEAD"]},
+    {
+      "kind": "test",
+      "argv": ["python", "-B", "-m", "scripts.project_workflow", "route-check", "--policy", "examples/route-check-policy.json", "--manifest", "examples/route-check-cases.json"],
+      "not_verified_exits": [2]
+    },
+    {
+      "kind": "test",
+      "argv": ["python", "-B", "-m", "scripts.project_workflow", "brief-preview", "--input", "examples/brief-preview.json"],
+      "not_verified_exits": [2]
+    }
+  ]
+}

@@ -1,0 +1,57 @@
+diff --git a/hermes_cli/plugin_host_wire.py b/hermes_cli/plugin_host_wire.py
+--- a/hermes_cli/plugin_host_wire.py
++++ b/hermes_cli/plugin_host_wire.py
+@@ -525,6 +525,16 @@
+         except RuntimeError:
+             slots.release()
+             raise
+-        reply = outcome.result(timeout=_remaining(deadline))
++        while True:
++            remaining = _remaining(deadline)
++            try:
++                reply = outcome.result(timeout=remaining)
++                break
++            except TimeoutError:
++                # An OS wait can wake before the monotonic deadline. A worker
++                # exception, unlike an early wake, remains on the finished future.
++                if outcome.done():
++                    reply = outcome.result()
++                    break
+         _remaining(deadline)
+         return self.result_of(reply)
+diff --git a/tests/hermes_cli/test_plugin_host_deadline.py b/tests/hermes_cli/test_plugin_host_deadline.py
+--- a/tests/hermes_cli/test_plugin_host_deadline.py
++++ b/tests/hermes_cli/test_plugin_host_deadline.py
+@@ -2,7 +2,7 @@
+ import json
+ from itertools import count
+ from queue import Queue
+-from threading import BoundedSemaphore, Event
++from threading import BoundedSemaphore, Event, current_thread
+ import time
+ from unittest import TestCase
+ from unittest.mock import patch
+@@ -98,3 +98,23 @@
++    def test_early_timeout_wakeup_does_not_end_the_call_before_its_deadline(self):
++        channel, writer, slots = self.fixture()
++        caller = current_thread()
++        waits = []
++        original = wire.Future.result
++
++        def result(future, timeout=None):
++            if current_thread() is caller:
++                waits.append(timeout)
++                if len(waits) == 1:
++                    raise TimeoutError()
++            return original(future, timeout)
++
++        with channel._pending_lock, patch.object(wire.Future, "result", result):
++            with self.assertRaises(TimeoutError):
++                self.call(channel)
++            self.assertGreaterEqual(len(waits), 2)
++        self.assert_worker_settled(slots)
++        self.assertEqual([], writer.frames)
++
+     def test_blocked_pipe_has_a_bounded_wait_and_keeps_its_worker_slot(self):
+         for stage in ("write", "flush"):
+             with self.subTest(stage=stage):

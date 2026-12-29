@@ -1,0 +1,31 @@
+{
+  "schema": "orchestra.canary-capture.v1",
+  "source": "synthetic",
+  "run_id": "trial-canary",
+  "start_ns": 1000000000,
+  "delivered_ns": 1123000000,
+  "finished_ns": 1126500000,
+  "attempts": [
+    {
+      "request_id": "routeA/req1",
+      "worker": "lead",
+      "role": "parent",
+      "sent_ns": 1001000000,
+      "finished_ns": 1040000000
+    },
+    {
+      "request_id": "routeB/req2",
+      "worker": "helper",
+      "role": "child",
+      "sent_ns": 1041000000,
+      "finished_ns": 1070000000
+    },
+    {
+      "request_id": "routeB/req3",
+      "worker": "helper",
+      "role": "child",
+      "sent_ns": 1071000000,
+      "finished_ns": 1101000000
+    }
+  ]
+}

@@ -1,34 +1,68 @@
 #!/usr/bin/env python3
 """Offline, read-only migration preview from a legacy Orchestrate config.
 
-Input is one explicitly supplied local path (positional or --input): JSON via the
-standard library, or YAML only when a safe loader from PyYAML/ruamel is available.
-Accepted legacy shapes are the active nested delegation.backends.orchestrate block
-or a flattened backend dict. Output is always a reviewable disabled draft
-(enabled: false) printed as JSON on stdout; warnings go to stderr.
+Input is one caller-opened blocking stream, supplied as --stdin json or --stdin yaml.
+The converter does not accept filenames or establish the stream's origin.
+YAML requires a safe loader from PyYAML or ruamel.
+Accepted legacy shapes are a nested delegation.backends.orchestrate block
+(no other explicit backend selector) or a flattened backend dict. An explicit
+selector with a supplied backend registry must resolve to its Orchestrate entry.
+Output is always a disabled draft (enabled: false) on stdout; warnings go to stderr.
 
-Only non-sensitive routing fields and explicit role/alias mappings are copied.
-Unsupported workflow features, legacy free/paid request caps and calendar periods,
-live concurrency controls, credentials, URLs, auth and runtime state are not
-interpreted or copied; warnings flag them without echoing values. This script never
-reads a live profile config, contacts an endpoint, resolves a model, or writes a file.
+Only allowlisted routing fields and explicit role/alias mappings are copied.
+Endpoint and authentication fields, legacy caps, and runtime state are not copied.
+Route labels matching recognized endpoint or credential shapes are dropped. This
+is not a general URL or secret detector. Sanitize stdin by removing endpoints and
+credentials, including from routing fields. Inspect stdout and stderr before
+using or sharing the draft. The script does not open a profile config, contact an
+endpoint, resolve a model, or write a file.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
+
+# Never write bytecode into the plugin/engine tree when this CLI imports it.
+sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from engine.policy import ALIAS, EFFORTS, MAX_WINDOW, MODEL, PROVIDER, parse_policy  # noqa: E402
+from engine.admission_identity import has_admission_conflict  # noqa: E402
+from engine.policy import ALIAS, EFFORTS, MAX_WINDOW, MODEL, PROVIDER, parse_policy, valid_identifier  # noqa: E402
 
 ROLES = ("scout", "coder", "thinker", "specialist", "reviewer")
+
+MAX_INT_DIGITS = 64
+MAX_INPUT_BYTES = 2_000_000
+
+# One shared YAML scalar subset is used by both loaders: booleans are only
+# true/false (either case), integers are decimal or 0o/0x/0b with optional
+# sign/underscores, and floats require a decimal point or exponent. Non-finite
+# spellings such as .inf/.nan stay strings rather than becoming float values.
+YAML_BOOL_TAG = "tag:yaml.org,2002:bool"
+YAML_INT_TAG = "tag:yaml.org,2002:int"
+YAML_FLOAT_TAG = "tag:yaml.org,2002:float"
+YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
+YAML_VALUE_TAG = "tag:yaml.org,2002:value"
+YAML_BOOL_PATTERN = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
+YAML_INT_PATTERN = re.compile(r"^[-+]?(?:[0-9_]+|0o[0-7_]+|0x[0-9a-fA-F_]+|0b[01_]+)$")
+YAML_FLOAT_PATTERN = re.compile(
+    r"^[-+]?(?:(?:[0-9][0-9_]*\.[0-9_]*|\.[0-9_]+)(?:[eE][-+]?[0-9]+)?|[0-9][0-9_]*[eE][-+]?[0-9]+)$"
+)
+_YAML_SHARED_SCALARS = (
+    (YAML_BOOL_TAG, YAML_BOOL_PATTERN, "tTfF"),
+    (YAML_INT_TAG, YAML_INT_PATTERN, "-+0123456789"),
+    (YAML_FLOAT_TAG, YAML_FLOAT_PATTERN, "-+.0123456789"),
+)
+# The legacy implicit value tag makes bare '=' fail outside a mapping key.
+_YAML_OVERRIDDEN_TAGS = frozenset(tag for tag, _, _ in _YAML_SHARED_SCALARS) | {YAML_VALUE_TAG}
 
 DEFAULT_MAX_PARALLEL = 4
 MAX_PARALLEL = 12
@@ -133,6 +167,15 @@ def _reject_cycles(root):
                 stack.append((child, False))
 
 
+def _bounded_int(value, base=10):
+    digits = value.lstrip("+-")
+    if base == 0:
+        digits = digits[2:]  # Caller has recognized a YAML radix prefix.
+    if len(digits) > MAX_INT_DIGITS:
+        raise ValueError("integer literal is too large")
+    return int(value, base)
+
+
 def _int_value(raw):
     if isinstance(raw, bool):
         return None
@@ -140,8 +183,13 @@ def _int_value(raw):
         return raw
     if isinstance(raw, float) and raw.is_integer():
         return int(raw)
-    if isinstance(raw, str) and re.fullmatch(r"[+-]?\d+", raw.strip()):
-        return int(raw.strip())
+    if isinstance(raw, str):
+        value = raw.strip()
+        if re.fullmatch(r"[+-]?\d+", value):
+            try:
+                return _bounded_int(value)
+            except ValueError:
+                return None
     return None
 
 
@@ -164,41 +212,70 @@ def _clamp(raw, default, minimum, maximum, label=None, clamped=None):
     return value
 
 
+def _select_nested_backend(legacy):
+    if "delegation" not in legacy:
+        return None, None
+    delegation = legacy["delegation"]
+    if not isinstance(delegation, dict):
+        raise InputError("delegation must be a mapping.")
+    if delegation.get("backend", "orchestrate") != "orchestrate":
+        raise InputError("delegation.backend must select orchestrate.")
+    backends = delegation.get("backends", {})
+    if not isinstance(backends, dict):
+        raise InputError("delegation.backends must be a mapping.")
+    if "orchestrate" not in backends:
+        if "backend" in delegation and "backends" in delegation:
+            raise InputError("delegation.backends must contain orchestrate.")
+        return delegation, None
+    selected = backends["orchestrate"]
+    if not isinstance(selected, dict):
+        raise InputError("delegation.backends.orchestrate must be a mapping.")
+    return delegation, selected
+
+
+_ROUTE_SOURCE_KEYS = ("aliases", "tiers")
+
+
 def _resolve_config(legacy):
-    """Select the active nested backend when present; never probe anything."""
+    """Overlay active backend fields over delegation over legacy, field by field."""
     if not isinstance(legacy, dict):
         raise ValueError("input must be a mapping")
 
-    merged = {}
-
-    delegation = legacy.get("delegation")
+    delegation, selected = _select_nested_backend(legacy)
+    sources = [legacy]
     if isinstance(delegation, dict):
-        for key in POLICY_INPUT_KEYS:
-            if key in legacy:
-                merged[key] = legacy[key]
-            if key in delegation:
-                merged[key] = delegation[key]
-
-        selected = None
-        backends = delegation.get("backends")
-        if isinstance(backends, dict):
-            backend_name = delegation.get("backend")
-            if isinstance(backend_name, str):
-                candidate = backends.get(backend_name)
-                if isinstance(candidate, dict):
-                    selected = candidate
-            elif isinstance(backends.get("orchestrate"), dict):
-                selected = backends["orchestrate"]
+        sources.append(delegation)
         if isinstance(selected, dict):
-            for key in POLICY_INPUT_KEYS:
-                if key in selected:
-                    merged[key] = selected[key]
-        return merged
-
-    for key in POLICY_INPUT_KEYS:
-        if key in legacy:
-            merged[key] = legacy[key]
+            sources.append(selected)
+    merged = {}
+    for source in sources:
+        fields = {key: source[key] for key in POLICY_INPUT_KEYS if key in source}
+        if "max_parallel_subagents" in fields:
+            legacy_parallel = fields.pop("max_parallel_subagents")
+            if fields.get("max_parallel") is None:
+                fields["max_parallel"] = legacy_parallel
+        # An explicit route source replaces the entire less-specific source,
+        # even when this layer supplies null or an empty table.
+        if any(key in fields for key in _ROUTE_SOURCE_KEYS):
+            for key in _ROUTE_SOURCE_KEYS:
+                merged.pop(key, None)
+        merged.update(fields)
     return merged
+
+
+def _shadowed_policy_keys(legacy):
+    delegation, selected = _select_nested_backend(legacy)
+    if not isinstance(selected, dict):
+        return []
+    outer = set()
+    for source in (legacy, delegation):
+        if isinstance(source, dict):
+            outer.update(key for key in POLICY_INPUT_KEYS if key in source)
+    selected_keys = {key for key in POLICY_INPUT_KEYS if key in selected}
+    for spellings in (("max_parallel", "max_parallel_subagents"), _ROUTE_SOURCE_KEYS):
+        if not selected_keys.isdisjoint(spellings):
+            selected_keys.update(spellings)
+    return sorted(outer & selected_keys)
 
 
 def _add_ignored_field_warnings(legacy, warnings):
@@ -213,7 +290,8 @@ def _add_ignored_field_warnings(legacy, warnings):
         key for key in keys
         if key.casefold() in {
             "request_cap", "free_tier_request_cap", "free_alias_request_cap",
-            "free_alias_monthly_cap", "free_alias_cap_period", "free_tier_monthly_cap",
+            "free_alias_monthly_cap", "free_alias_cap_period", "free_tier_cap_period",
+            "free_tier_cap_overflow", "free_tier_monthly_cap",
         }
     })
     if cap_keys:
@@ -233,9 +311,7 @@ def _add_ignored_field_warnings(legacy, warnings):
             "paid limits are not interpreted.",
         )
     if any(
-        key == "channels"
-        or key == "max_inflight"
-        or key.casefold().endswith("_channels")
+        key.casefold() in {"channels", "max_inflight"} or key.casefold().endswith("_channels")
         for key in keys
     ):
         _warn(
@@ -267,6 +343,17 @@ def _add_ignored_field_warnings(legacy, warnings):
             warnings,
             "ignored default_alias; roles come only from explicitly supplied role mappings.",
         )
+    if "default_tier" in folded:
+        _warn(
+            warnings,
+            "ignored unsupported legacy field default_tier; roles come only from explicitly "
+            "supplied role mappings.",
+        )
+    if "aux_chain" in folded:
+        _warn(
+            warnings,
+            "ignored unsupported legacy field aux_chain; no auxiliary routing chain is synthesized.",
+        )
     if "local_offline_alias" in folded:
         _warn(
             warnings,
@@ -278,13 +365,18 @@ def _add_ignored_field_warnings(legacy, warnings):
         _warn(warnings, "ignored max_concurrent_children; policy uses max_parallel.")
 
 
-def _alias_entries(cfg):
+def _alias_entries(cfg, warnings=None):
+    for key in _ROUTE_SOURCE_KEYS:
+        table = cfg.get(key)
+        if table is not None and not isinstance(table, (dict, list)):
+            raise InputError(f"{key} must be a mapping, list, or null.")
+
     raw_aliases = cfg.get("aliases")
     raw_tiers = cfg.get("tiers")
+    if warnings is not None and raw_aliases and raw_tiers:
+        _warn(warnings, "both aliases and tiers are configured; aliases are used and tiers are ignored.")
 
-    source = raw_aliases
-    if not source and raw_tiers:
-        source = raw_tiers
+    source = raw_aliases or raw_tiers
 
     entries = []
     if isinstance(source, dict):
@@ -299,12 +391,8 @@ def _alias_entries(cfg):
     return entries
 
 
-def _valid_identifier(value, pattern):
-    return (
-        isinstance(value, str)
-        and pattern.fullmatch(value) is not None
-        and value.casefold() not in {"auto", "inherit", "default"}
-    )
+def _valid_provider_or_model(value, pattern):
+    return valid_identifier(value, pattern) and value.casefold() not in {"auto", "inherit", "default"}
 
 
 def _migrate_aliases(cfg, warnings):
@@ -319,18 +407,23 @@ def _migrate_aliases(cfg, warnings):
 
     invalid_names = 0
     truncated = False
+    seen_names = set()
 
-    for name, entry in _alias_entries(cfg):
+    for name, entry in _alias_entries(cfg, warnings):
         if not isinstance(entry, dict):
             invalid_names += 1
             continue
-        if not isinstance(name, str) or ALIAS.fullmatch(name) is None:
+        if not valid_identifier(name, ALIAS):
             invalid_names += 1
             continue
+        if name in seen_names:
+            _warn(warnings, f"duplicate alias name '{name}' skipped.")
+            continue
+        seen_names.add(name)
 
         provider = entry.get("provider")
         model = entry.get("model")
-        if not _valid_identifier(provider, PROVIDER) or not _valid_identifier(model, MODEL):
+        if not _valid_provider_or_model(provider, PROVIDER) or not _valid_provider_or_model(model, MODEL):
             _warn(
                 warnings,
                 f"skipped alias '{name}': provider or model is not an allowed "
@@ -357,6 +450,8 @@ def _migrate_aliases(cfg, warnings):
         )
 
         raw_vision = entry.get("vision") if "vision" in entry else entry.get("supports_vision")
+        if raw_vision is not None and not isinstance(raw_vision, bool):
+            _warn(warnings, f"invalid vision flag for alias '{name}'; using false.")
         vision = raw_vision if isinstance(raw_vision, bool) else False
 
         raw_effort = entry.get("reasoning_effort")
@@ -400,7 +495,11 @@ def _migrate_aliases(cfg, warnings):
             )
 
         raw_enabled = entry.get("enabled", True)
-        enabled = raw_enabled if isinstance(raw_enabled, bool) else True
+        if isinstance(raw_enabled, bool):
+            enabled = raw_enabled
+        else:
+            enabled = False
+            _warn(warnings, f"invalid enabled value for alias '{name}'; route disabled.")
         if manual or name in disabled:
             enabled = False
 
@@ -449,7 +548,31 @@ def _chain_items(raw):
     return None
 
 
+def _role_mapping(cfg, map_name):
+    mapping = cfg.get(map_name)
+    return mapping if isinstance(mapping, dict) else None
+
+
+_PAIR_ROLE_MAPS = (
+    "role_default_aliases",
+    "role_default_tiers",
+    "offline_role_aliases",
+    "offline_role_tiers",
+)
+_LEGACY_ROLE_MAPS = _PAIR_ROLE_MAPS + ("role_chain",)
+
+
+def _role_key_present(cfg, map_name, role):
+    mapping = _role_mapping(cfg, map_name)
+    return mapping is not None and role in mapping
+
+
 def _migrate_roles(cfg, aliases, warnings):
+    # Validate effective tables before fallback can treat a malformed value as absent.
+    for map_name in ROLE_MAP_KEYS:
+        if map_name in cfg and not isinstance(cfg[map_name], dict):
+            raise InputError(f"{map_name} must be a mapping.")
+
     for map_name in ROLE_MAP_KEYS:
         mapping = cfg.get(map_name)
         if not isinstance(mapping, dict):
@@ -465,11 +588,24 @@ def _migrate_roles(cfg, aliases, warnings):
 
     roles = {}
     alias_names = set(aliases)
-    for role in ROLES:
+
+    def append_items(role, items, chain):
+        for item in items:
+            if valid_identifier(item, ALIAS) and item in alias_names:
+                if item not in chain:
+                    chain.append(item)
+            else:
+                _warn(
+                    warnings,
+                    f"role '{role}' referenced an unavailable or invalid alias; "
+                    "entry dropped.",
+                )
+
+    def pair_chain(role):
         chain = []
-        for map_name in ROLE_MAP_KEYS:
-            mapping = cfg.get(map_name)
-            if not isinstance(mapping, dict) or role not in mapping:
+        for map_name in _PAIR_ROLE_MAPS:
+            mapping = _role_mapping(cfg, map_name)
+            if mapping is None or role not in mapping:
                 continue
             items = _chain_items(mapping.get(role))
             if items is None:
@@ -478,16 +614,51 @@ def _migrate_roles(cfg, aliases, warnings):
                     f"role '{role}' setting ignored; expected a string or list.",
                 )
                 continue
-            for item in items:
-                if isinstance(item, str) and item in alias_names:
-                    if item not in chain:
-                        chain.append(item)
-                else:
-                    _warn(
-                        warnings,
-                        f"role '{role}' referenced an unavailable or invalid alias; "
-                        "entry dropped.",
-                    )
+            append_items(role, items, chain)
+        return chain
+
+    for role in ROLES:
+        roles_mapping = _role_mapping(cfg, "roles")
+        canonical_present = roles_mapping is not None and role in roles_mapping
+        role_chain_mapping = _role_mapping(cfg, "role_chain")
+        # Only an absent role or an explicitly empty list inherits the legacy pair.
+        has_role_chain = role_chain_mapping is not None and role in role_chain_mapping
+        role_chain_items = _chain_items(role_chain_mapping[role]) if has_role_chain else []
+
+        if canonical_present:
+            if any(_role_key_present(cfg, map_name, role) for map_name in _LEGACY_ROLE_MAPS):
+                _warn(
+                    warnings,
+                    f"role '{role}' uses canonical roles; legacy role_chain/default/offline "
+                    "settings were ignored.",
+                )
+            items = _chain_items(roles_mapping.get(role))
+            if items is None:
+                _warn(
+                    warnings,
+                    f"role '{role}' setting ignored; expected a string or list.",
+                )
+                items = []
+            chain = []
+            append_items(role, items, chain)
+        elif role_chain_items != []:
+            if any(_role_key_present(cfg, map_name, role) for map_name in _PAIR_ROLE_MAPS):
+                _warn(
+                    warnings,
+                    f"role '{role}' uses role_chain; default/offline fallback settings "
+                    "were ignored.",
+                )
+            chain = []
+            if role_chain_items is None:
+                _warn(
+                    warnings,
+                    f"role '{role}' setting ignored; expected a string or list.",
+                )
+            else:
+                append_items(role, role_chain_items, chain)
+        else:
+            chain = pair_chain(role)
+
         if len(chain) > MAX_CHAIN:
             _warn(
                 warnings,
@@ -501,17 +672,31 @@ def _migrate_roles(cfg, aliases, warnings):
 
 def migrate(legacy):
     """Return (disabled draft policy, warnings) without modifying the input."""
+    policy, warnings, _ = _migrate(legacy)
+    return policy, warnings
+
+
+def _migrate(legacy):
     if not isinstance(legacy, dict):
         raise InputError("input must be a mapping.")
     _reject_cycles(legacy)
     warnings = []
+    diagnostics = []
+    shadowed = _shadowed_policy_keys(legacy)
+    if shadowed:
+        _warn(
+            warnings,
+            "ignored outer policy fields shadowed by the active nested backend "
+            f"({', '.join(shadowed)}).",
+        )
     cfg = _resolve_config(legacy)
     _add_ignored_field_warnings(legacy, warnings)
+    if warnings:
+        diagnostics.append("legacy_fields")
 
     clamped = []
     max_parallel = _clamp(
-        cfg.get("max_parallel") if cfg.get("max_parallel") is not None
-        else cfg.get("max_parallel_subagents"),
+        cfg.get("max_parallel"),
         DEFAULT_MAX_PARALLEL, 1, MAX_PARALLEL, "max_parallel", clamped,
     )
     max_brief_bytes = _clamp(
@@ -521,9 +706,21 @@ def migrate(legacy):
     if clamped:
         fields = ", ".join(dict.fromkeys(clamped))
         _warn(warnings, f"clamped out-of-range values ({fields}).")
+        diagnostics.append("limits")
 
+    before_aliases = len(warnings)
     aliases = _migrate_aliases(cfg, warnings)
+    if len(warnings) != before_aliases:
+        diagnostics.append("aliases")
+    before_roles = len(warnings)
     roles = _migrate_roles(cfg, aliases, warnings)
+    if len(warnings) != before_roles:
+        diagnostics.append("roles")
+
+    if has_admission_conflict(aliases):
+        _warn(warnings, "v1 stores refuse this draft even while disabled: different provider spellings share an "
+                        "admission budget for the same model. Review the conflicting aliases before saving.")
+        diagnostics.append("admission_conflict")
 
     _warn(
         warnings,
@@ -537,16 +734,114 @@ def migrate(legacy):
         "aliases": aliases,
         "roles": roles,
     }
-    return parse_policy(draft), warnings
+    return parse_policy(draft), warnings, diagnostics
 
 
-def _looks_remote(value):
-    if not isinstance(value, str):
-        return True
-    stripped = value.strip()
-    if "://" in stripped or stripped.startswith("//") or stripped.startswith("\\\\"):
-        return True
-    return re.match(r"^(?:https?|ftp|sftp|data|file):", stripped, re.IGNORECASE) is not None
+def _shared_yaml_resolvers(base_resolvers):
+    resolvers = {}
+    for first, items in base_resolvers.items():
+        kept = [
+            (tag, regex) for tag, regex in items
+            if tag not in _YAML_OVERRIDDEN_TAGS
+        ]
+        if kept:
+            resolvers[first] = kept
+    for tag, pattern, first_chars in _YAML_SHARED_SCALARS:
+        for ch in first_chars:
+            resolvers.setdefault(ch, []).append((tag, pattern))
+    return resolvers
+
+
+def _yaml_construct_bool(loader, node):
+    value = loader.construct_scalar(node)
+    if not YAML_BOOL_PATTERN.fullmatch(value):
+        raise ValueError("invalid boolean literal")
+    return value.lower() == "true"
+
+
+def _validate_yaml_keys(node, scalar_node):
+    for key, _ in node.value:
+        if key.tag == YAML_MERGE_TAG:
+            raise ValueError("YAML merge directives are not supported")
+        if not isinstance(key, scalar_node):
+            raise ValueError("YAML mapping keys must be scalars")
+
+
+def _yaml_construct_int(loader, node):
+    value = str(loader.construct_scalar(node)).replace("_", "")
+    prefixed = value.lstrip("+-")[:2].lower() in ("0o", "0x", "0b")
+    return _bounded_int(value, 0 if prefixed else 10)
+
+
+def _finite_float(value):
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("non-finite number")
+    return result
+
+
+def _yaml_construct_float(loader, node):
+    return _finite_float(str(loader.construct_scalar(node)).replace("_", ""))
+
+
+def _reject_yaml_collection(_loader, _node):
+    raise ValueError("use ordinary YAML mappings and sequences")
+
+
+def _register_yaml_constructors(constructor):
+    constructor.add_constructor(YAML_BOOL_TAG, _yaml_construct_bool)
+    constructor.add_constructor(YAML_INT_TAG, _yaml_construct_int)
+    constructor.add_constructor(YAML_FLOAT_TAG, _yaml_construct_float)
+    # These tags use separate mapping constructors and aren't needed by the config schema.
+    for name in ("set", "omap", "pairs"):
+        constructor.add_constructor(f"tag:yaml.org,2002:{name}", _reject_yaml_collection)
+
+
+def _yaml12_loader(yaml):
+    """PyYAML loader with duplicate-key refusal and the shared scalar grammar."""
+    class UniqueLoader(yaml.SafeLoader):
+        pass
+
+    # Assign a fresh map so the base SafeLoader resolver never changes.
+    UniqueLoader.yaml_implicit_resolvers = _shared_yaml_resolvers(
+        yaml.SafeLoader.yaml_implicit_resolvers
+    )
+
+    def construct_mapping(loader, node):
+        data = {}
+        yield data
+        if not isinstance(node, yaml.MappingNode):
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping", node.start_mark, "expected a mapping", node.start_mark,
+            )
+        _validate_yaml_keys(node, yaml.ScalarNode)
+        # Normalize explicitly tagged value keys only after refusing merges.
+        loader.flatten_mapping(node)
+        seen = set()
+        for key_node, _ in node.value:
+            key = loader.construct_object(key_node)
+            try:
+                hash(key)
+            except TypeError:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping", node.start_mark,
+                    "found an unhashable key", key_node.start_mark,
+                ) from None
+            if key in seen:
+                raise yaml.constructor.ConstructorError(
+                    "while constructing a mapping", node.start_mark,
+                    f"found duplicate key {key!r}", key_node.start_mark,
+                )
+            seen.add(key)
+        for key_node, value_node in node.value:
+            key = loader.construct_object(key_node)
+            data[key] = loader.construct_object(value_node)
+
+    UniqueLoader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_mapping
+    )
+    _register_yaml_constructors(UniqueLoader)
+    return UniqueLoader
 
 
 def _load_yaml(text):
@@ -556,69 +851,141 @@ def _load_yaml(text):
         yaml = None
     if yaml is not None:
         try:
-            return yaml.safe_load(text)
+            loader = _yaml12_loader(yaml)(text)
+            try:
+                return loader.get_single_data()
+            finally:
+                loader.dispose()
         except Exception:
             raise InputError("invalid or unsafe YAML input.") from None
     try:
         from ruamel.yaml import YAML  # type: ignore
+        from ruamel.yaml.composer import Composer  # type: ignore
+        from ruamel.yaml.constructor import SafeConstructor  # type: ignore
+        from ruamel.yaml.events import AliasEvent  # type: ignore
+        from ruamel.yaml.nodes import ScalarNode  # type: ignore
+        from ruamel.yaml.resolver import Resolver as RuamelResolver  # type: ignore
+        from ruamel.yaml.resolver import VersionedResolver  # type: ignore
     except Exception:
         raise InputError("YAML input requires a safe loader (PyYAML or ruamel.yaml).") from None
+
+    shared_resolvers = _shared_yaml_resolvers(RuamelResolver.yaml_implicit_resolvers)
+
+    # Derived classes only: the ruamel safe constructor and base resolver stay untouched.
+    class SharedResolver(VersionedResolver):
+        @property
+        def versioned_resolver(self):
+            return {key: list(items) for key, items in shared_resolvers.items()}
+
+    class BoundedConstructor(SafeConstructor):
+        def flatten_mapping(self, node):
+            _validate_yaml_keys(node, ScalarNode)
+            return super().flatten_mapping(node)
+
+    class UniqueAnchorComposer(Composer):
+        def compose_node(self, parent, index):
+            event = self.parser.peek_event()
+            if not isinstance(event, AliasEvent) and event.anchor in self.anchors:
+                # Refuse before ruamel emits a warning with source locations.
+                raise InputError("duplicate YAML anchor")
+            return super().compose_node(parent, index)
+
+    _register_yaml_constructors(BoundedConstructor)
     try:
-        return YAML(typ="safe").load(text)
+        # pure=True keeps the Python parser so resolver overrides are honored.
+        parser = YAML(typ="safe", pure=True)
+        parser.Composer = UniqueAnchorComposer
+        parser.Constructor = BoundedConstructor
+        parser.Resolver = SharedResolver
+        return parser.load(text)
     except Exception:
         raise InputError("invalid or unsafe YAML input.") from None
 
 
-def _load_input(path_text):
-    if not isinstance(path_text, str) or not path_text.strip():
-        raise InputError("provide an explicit local input path.")
-    if _looks_remote(path_text):
-        raise InputError("input must be an explicit local file path, not a URL or UNC path.")
-    path = Path(path_text.strip())
-    try:
-        if not path.exists() or not path.is_file():
-            raise InputError("input must be an existing local file.")
-        if path.stat().st_size > 2_000_000:
-            raise InputError("input file is too large (limit 2 MB).")
-        text = path.read_text(encoding="utf-8-sig")
-    except InputError:
-        raise
-    except Exception:
-        raise InputError("could not read the local input file.") from None
+def _unique_json_pairs(pairs):
+    mapping = {}
+    for key, value in pairs:
+        if key in mapping:
+            raise ValueError("duplicate JSON key")
+        mapping[key] = value
+    return mapping
 
-    if path.suffix.lower() in {".yaml", ".yml"}:
+
+def _reject_json_constant(value):
+    raise ValueError("non-finite JSON number")
+
+
+def _load_stdin(format_name):
+    if sys.stdin is None or sys.stdin.isatty():
+        raise InputError("redirect or pipe the configuration into standard input.")
+    raw = bytearray()
+    try:
+        read = sys.stdin.buffer.read
+        while len(raw) <= MAX_INPUT_BYTES:
+            chunk = read(min(65_536, MAX_INPUT_BYTES + 1 - len(raw)))
+            if chunk is None:
+                raise BlockingIOError
+            if not chunk:
+                break
+            raw.extend(chunk)
+    except BlockingIOError:
+        raise InputError("standard input is not ready; use a blocking stream.") from None
+    except (AttributeError, OSError, ValueError):
+        raise InputError("could not read standard input.") from None
+    return _decode_input(raw, format_name)
+
+
+def _decode_input(raw, format_name):
+    if len(raw) > MAX_INPUT_BYTES:
+        raise InputError("input is too large (limit 2 MB).")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise InputError("input must be UTF-8 text.") from None
+
+    if format_name == "yaml":
         return _load_yaml(text)
     try:
-        return json.loads(text)
+        return json.loads(
+            text,
+            object_pairs_hook=_unique_json_pairs,
+            parse_constant=_reject_json_constant,
+            parse_int=_bounded_int,
+            parse_float=_finite_float,
+        )
     except Exception:
         raise InputError("invalid JSON input.") from None
 
 
+class _MigrationArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(2, "error: use --stdin json or --stdin yaml; filenames are not accepted.\n")
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(
+    parser = _MigrationArgumentParser(
         prog="migrate_orchestrate.py",
         description=(
-            "Offline migration preview: read one explicit local JSON/YAML file "
+            "Offline migration preview: read one JSON/YAML stream "
             "and print a disabled Orchestra draft policy to stdout."
         ),
+        epilog=(
+            "Sanitize stdin: remove endpoints and credentials, including from routing fields. "
+            "The converter drops recognized endpoint and credential shapes in route labels; "
+            "it is not a general URL or secret detector. "
+            "Inspect stdout and stderr before using or sharing the draft."
+        ),
+        allow_abbrev=False,
     )
-    parser.add_argument("input", nargs="?", help="explicit local JSON config path")
-    parser.add_argument(
-        "--input", dest="input_option", help="explicit local JSON or YAML config path"
-    )
+    parser.add_argument("--stdin", choices=("json", "yaml"), required=True,
+                        help="read a redirected blocking JSON or YAML stream through EOF")
+    parser.add_argument("--report", action="store_true",
+                        help="wrap the disabled policy and diagnostic categories in a Desktop review document")
     args = parser.parse_args(argv)
 
-    if args.input and args.input_option:
-        print("error: provide exactly one input path.", file=sys.stderr)
-        return 2
-    source = args.input_option if args.input_option is not None else args.input
-    if not source:
-        print("error: provide an explicit local input path.", file=sys.stderr)
-        return 2
-
     try:
-        data = _load_input(source)
-        policy, warnings = migrate(data)
+        policy, warnings, diagnostics = _migrate(_load_stdin(args.stdin))
     except InputError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -633,7 +1000,11 @@ def main(argv=None):
         if not warning.startswith("warning:"):
             warning = f"warning: {warning}"
         print(warning, file=sys.stderr)
-    print(json.dumps(policy, indent=2))
+    if args.report:
+        print(json.dumps({"schema": "orchestra.migration-report.v1", "policy": policy,
+                          "diagnostics": diagnostics}, indent=2))
+    else:
+        print(json.dumps(policy, indent=2))
     return 0
 
 

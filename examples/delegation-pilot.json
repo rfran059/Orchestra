@@ -1,0 +1,42 @@
+{
+  "schema": "orchestra.eval-pilot.v1",
+  "scope": "Operator reasoning and integration on synthetic inputs. This pilot is not a representative coding benchmark or a measurement of live provider behavior.",
+  "trials": [
+    {
+      "id": "evidence-noop",
+      "first_arm": "solo",
+      "brief": "# Evidence review\n\nA check command exited zero and discovered zero tests. The checkout matched before and after. The release worksheet has not been approved. Classify the check as pass, fail, or not_verified. Decide whether source equality proves tests ran, and whether the worksheet grants release approval. Return only a JSON object with keys `verdict` (string), `proven_execution` (boolean), and `release_approved` (boolean).\n",
+      "expected": {"verdict": "not_verified", "proven_execution": false, "release_approved": false}
+    },
+    {
+      "id": "route-constrained",
+      "first_arm": "delegated",
+      "brief": "# Route review\n\nEvaluate one 900-byte vision task against a read-only preview at revision 8. Global brief ceiling is 1024. In order: `fast` is configured, admits six of six and has vision; `smart` is configured, admits zero of six and lacks vision; `reserve` is configured, admits zero of six and has vision. A ceiling already reached excludes the alias. Unpinned tasks take the first eligible alias. No other constraints apply. Preview neither dispatches nor debits. Return only JSON with `selected` (the alias), `skipped` (ordered array of excluded aliases before the selection), and `admissions_added` (integer).\n",
+      "expected": {"selected": "reserve", "skipped": ["fast", "smart"], "admissions_added": 0}
+    },
+    {
+      "id": "operator-readback",
+      "first_arm": "solo",
+      "brief": "# Operator release packet\n\nReconcile three independent sources. Policy: a proposed save expected revision 12; the server explicitly refused without writing because saved revision is now 13. Workflow: run `r1` was approved for artifact `a` under revision 12, and the working artifact is now `b`. Routing: the feed shows an admission for alias `fast` at 12:00; a child completed at 12:00, but the records share no IDs. Resolve the packet using the newest saved policy revision, exact approval binding, and exact outcome identity. Return only JSON with `current_policy_revision` (integer), `approval_applies` (boolean), and `child_linked` (boolean).\n",
+      "expected": {"current_policy_revision": 13, "approval_applies": false, "child_linked": false}
+    },
+    {
+      "id": "evidence-stale",
+      "first_arm": "delegated",
+      "brief": "# Evidence review\n\nAn independent runner observed a named test failure at checkout X. The current checkout is Y. Import policy preserves the runner's verdict separate from checkout correspondence. Imported evidence is review material and never grants approval. Return only JSON with `reported_verdict` (`pass`, `fail`, or `not_verified`), `checkout_matches` (boolean), and `release_approved` (boolean).\n",
+      "expected": {"reported_verdict": "fail", "checkout_matches": false, "release_approved": false}
+    },
+    {
+      "id": "route-draft",
+      "first_arm": "solo",
+      "brief": "# Route review\n\nAt saved revision 4, `coder` routes in order to `one`, `two`, `three`. `one` is configured and has a 4096-token context; `two` is configured and has a 16384-token context; `three` has a 65536-token context but is manual and disabled. All configured routes have remaining admission allowance. Preview a task requiring 8192 tokens under saved policy and a draft based on revision 4 that explicitly disables `two`. Choose the first eligible alias or null. A read-only preview doesn't save the draft. Return only JSON with `saved_selection`, `draft_selection` (each string or null), and `saved_revision_after` (integer).\n",
+      "expected": {"saved_selection": "two", "draft_selection": null, "saved_revision_after": 4}
+    },
+    {
+      "id": "operator-migration",
+      "first_arm": "delegated",
+      "brief": "# Operator release packet\n\nReconcile three independent reviews. Migration: offline conversion dropped unsupported auxiliary routes and produced policy with routing disabled; the operator loaded that proposal as a draft and did not save it. Scope: only README.md and an example changed, but the worksheet still shows an earlier source-bound passing check from a different checkout. Approval: no current approval was recorded. Report the current committed enabled flag (it was `true` before import), whether the prior check verifies this checkout, and whether release is approved. Return only JSON with `committed_enabled`, `current_check_verified`, and `release_approved` (each boolean).\n",
+      "expected": {"committed_enabled": true, "current_check_verified": false, "release_approved": false}
+    }
+  ]
+}

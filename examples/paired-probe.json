@@ -1,0 +1,119 @@
+{
+  "arms": {
+    "a": {
+      "command": [
+        "python",
+        "-B",
+        "-c",
+        "n=20000; total=sum(i*i for i in range(n)); print(\"ITEMS=%d\" % n)"
+      ],
+      "max_ms": 22.257200005697086,
+      "median_ms": 17.32579999952577,
+      "min_ms": 16.078400003607385,
+      "range_ms": 6.178800002089702,
+      "samples_ms": [
+        19.896799989510328,
+        17.32579999952577,
+        16.078400003607385,
+        22.257200005697086,
+        16.601499999524094
+      ]
+    },
+    "b": {
+      "command": [
+        "python",
+        "-B",
+        "-c",
+        "n=20000; total=sum([i*i for i in range(n)]); print(\"ITEMS=%d\" % n)"
+      ],
+      "max_ms": 24.890699991374277,
+      "median_ms": 18.55339999019634,
+      "min_ms": 16.53449999867007,
+      "range_ms": 8.356199992704205,
+      "samples_ms": [
+        18.55339999019634,
+        16.53449999867007,
+        22.320600008242764,
+        24.890699991374277,
+        16.711299991584383
+      ]
+    }
+  },
+  "comparison_suppressed": false,
+  "expected_work": {
+    "count": 20000,
+    "token": "ITEMS"
+  },
+  "failure": null,
+  "max_stdout_bytes": 1024,
+  "order_sequence": [
+    "AB",
+    "BA",
+    "AB",
+    "BA",
+    "AB"
+  ],
+  "paired": {
+    "direction": "b_minus_a",
+    "max_ms": 6.242200004635379,
+    "median_ms": 0.10979999206028879,
+    "min_ms": -1.3433999993139878,
+    "range_ms": 7.5856000039493665,
+    "samples_ms": [
+      -1.3433999993139878,
+      -0.7913000008556992,
+      6.242200004635379,
+      2.63349998567719,
+      0.10979999206028879
+    ]
+  },
+  "pairs": [
+    {
+      "a_ms": 19.896799989510328,
+      "b_minus_a_ms": -1.3433999993139878,
+      "b_ms": 18.55339999019634,
+      "order": "AB",
+      "pair": 1
+    },
+    {
+      "a_ms": 17.32579999952577,
+      "b_minus_a_ms": -0.7913000008556992,
+      "b_ms": 16.53449999867007,
+      "order": "BA",
+      "pair": 2
+    },
+    {
+      "a_ms": 16.078400003607385,
+      "b_minus_a_ms": 6.242200004635379,
+      "b_ms": 22.320600008242764,
+      "order": "AB",
+      "pair": 3
+    },
+    {
+      "a_ms": 22.257200005697086,
+      "b_minus_a_ms": 2.63349998567719,
+      "b_ms": 24.890699991374277,
+      "order": "BA",
+      "pair": 4
+    },
+    {
+      "a_ms": 16.601499999524094,
+      "b_minus_a_ms": 0.10979999206028879,
+      "b_ms": 16.711299991584383,
+      "order": "AB",
+      "pair": 5
+    }
+  ],
+  "pairs_completed": 5,
+  "pairs_requested": 5,
+  "reason": null,
+  "schema": "orchestra.paired-probe.v1",
+  "status": "measured",
+  "timeout_seconds": 20.0,
+  "workload_guidance": {
+    "limiter": "Python interpreter startup and allocation of the 20,000-square list; this is not a product path.",
+    "rationale": "Harness smoke example: sum the same 20,000 squares in two local Python expressions.",
+    "source": "caller",
+    "tuning": "Do not extrapolate from this fixture; replace both argv lists with the real local workload before tuning."
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "tasks": [
+    {"goal": "Review the diff.", "context": "Report findings by file.", "agent_role": "reviewer"},
+    {"goal": "Check the rendered example.", "vision_required": true}
+  ]
+}

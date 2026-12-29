@@ -4,5 +4,6 @@
   "description": "Live routing policy and workflow evidence for Hermes.",
   "version": "0.1.0",
   "tab": {"path": "/plugins/orchestra", "hidden": true},
-  "api": "plugin_api.py"
+  "api": "plugin_api.py",
+  "named_provider_identity": true
 }

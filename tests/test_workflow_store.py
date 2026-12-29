@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from engine.state import Conflict, Refused, State
 from engine.workflow_store import WorkflowStore
@@ -11,6 +12,7 @@ class WorkflowStoreTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.state = State(Path(temp.name) / "state.sqlite3")
+        self.state.session_controls.set("session-one", "orchestration", True)
         self.repo = WorkflowStore(self.state)
         self.record = self.repo.begin("session-one", "feature", "a" * 64)
 
@@ -26,6 +28,45 @@ class WorkflowStoreTests(unittest.TestCase):
             with self.subTest(action=action), self.assertRaises(Refused):
                 self.repo.agent_step("session-one", self.record["id"], 1, action)
         self.assertEqual(1, self.repo.get(self.record["id"])["version"])
+
+    def test_session_can_complete_without_operator_or_invented_checks(self):
+        import json
+        from engine.integration import workflow_tool
+
+        run_id = self.record["id"]
+        with patch("engine.integration.profile_state", return_value=self.state):
+            def step(action, version, owner="session-one", **fields):
+                return json.loads(workflow_tool({"action": action, "run_id": run_id,
+                                                 "version": version, **fields}, session_id=owner))
+
+            self.assertTrue(step("start", 1)["ok"])
+            submitted = step("submit", 2, artifact="b" * 64)
+            self.assertTrue(submitted["ok"])
+            self.assertFalse(step("complete", 3, owner="session-two")["ok"])
+            self.assertFalse(step("complete", 2)["ok"])
+            self.assertFalse(step("complete", 3, actor="operator")["ok"])
+            done = step("complete", 3)
+        self.assertTrue(done["ok"], done)
+        self.assertEqual("complete", done["state"])
+        self.assertEqual(submitted["evidence"], done["evidence"])
+        self.assertIsNone(done["evidence"]["approval"])
+        self.assertEqual("b" * 64, done["artifact"])
+        readback = self.repo.operator_detail(run_id)
+        self.assertEqual(["archive"], readback["run"]["allowed_actions"])
+        self.assertEqual("complete", readback["history"]["entries"][0]["action"])
+        self.assertEqual([], self.repo.operator_queue(run_id=run_id)["runs"][0]["needs_operator"])
+        self.assertEqual("complete", self.repo.archive(run_id, done["version"])["state"])
+
+    def test_session_cannot_complete_after_resuming_a_failed_check(self):
+        run_id = self.record["id"]
+        self.repo.agent_step("session-one", run_id, 1, "start")
+        self.repo.agent_step("session-one", run_id, 2, "submit")
+        self.repo.operator_step(run_id, 3, "record_check", artifact=self.record["artifact"],
+                                check="tests_pass", outcome="fail")
+        run = self.repo.agent_step("session-one", run_id, 4, "resume")
+        with self.assertRaisesRegex(ValueError, "failed or blocked checks"):
+            self.repo.agent_step("session-one", run_id, run["version"], "complete")
+        self.assertEqual(run["version"], self.repo.get(run_id)["version"])
 
     def test_policy_change_makes_existing_workflow_revision_stale(self):
         self.state.save_policy(0, {"max_parallel": 3})

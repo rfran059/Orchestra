@@ -1,0 +1,410 @@
+diff --git a/agent/subagents/routes.py b/agent/subagents/routes.py
+index 088e7e5..53d2e95 100644
+--- a/agent/subagents/routes.py
++++ b/agent/subagents/routes.py
+@@ -577,11 +577,15 @@ def _bound_task_route(backend, invoke, payload, lookup, *, observe=False,
+         if execution_profile not in BOUND_PROFILES:
+             raise DelegationRouteError(
+                 f"Invalid bound-start proposal: unsupported execution_profile {execution_profile!r}; "
+-                "supported bound profiles are web and repo_read.")
++                f"supported bound profiles are {', '.join(sorted(BOUND_PROFILES))}.")
+         if execution_profile == "repo_read":
+             if not isinstance(execution_root, str) or not execution_root.strip():
+                 raise DelegationRouteError(
+                     "Invalid bound-start proposal: 'repo_read' requires a string 'execution_root'.")
++        elif execution_profile == "no_tools":
++            if "execution_root" in document:
++                raise DelegationRouteError(
++                    "Invalid bound-start proposal: 'no_tools' does not accept 'execution_root'.")
+         elif execution_root is not None:
+             raise DelegationRouteError(
+                 "Invalid bound-start proposal: 'execution_root' is only allowed with 'repo_read'.")
+diff --git a/agent/subagents/spawn.py b/agent/subagents/spawn.py
+index 2af8594..cf2c3f9 100644
+--- a/agent/subagents/spawn.py
++++ b/agent/subagents/spawn.py
+@@ -268,6 +268,7 @@ def _build_child_agent(
+     child_depth = getattr(parent_agent, "_delegate_depth", 0) + 1
+     max_spawn = _get_max_spawn_depth()
+     execution_toolsets = route_toolsets
++    no_tools_profile = False
+     if worker_authority is not None:
+         if type(worker_authority) is not WorkerAuthority:
+             raise ValueError("Worker execution profile requires a host-sealed authority.")
+@@ -277,12 +278,17 @@ def _build_child_agent(
+             if supplied is not None and set(supplied) != set(profile_toolsets):
+                 raise ValueError("Worker execution profile cannot be combined with unrelated toolsets.")
+         execution_toolsets = toolsets or route_toolsets or profile_toolsets
++        no_tools_profile = worker_authority.profile == "no_tools"
+     # A route's toolset cap is the whole tool list its author wrote: it promotes to orchestrator only when it names
+     # the delegation toolset itself. A continued child's saved toolsets (the only other explicit list) carry
+     # delegation exactly when it was an orchestrator, so the same rule keeps a capped leaf a leaf on continue.
+     # route_cap_error judges a cap with the same rule (agent/subagents/toolsets.py::child_role).
+-    effective_role = child_role(toolsets or execution_toolsets, orchestrator_enabled=_get_orchestrator_enabled(),
+-                                child_depth=child_depth, max_spawn=max_spawn)
++    if no_tools_profile:
++        # Text-only bound workers never inherit the parent's role or toolsets.
++        effective_role = "leaf"
++    else:
++        effective_role = child_role(toolsets or execution_toolsets, orchestrator_enabled=_get_orchestrator_enabled(),
++                                    child_depth=child_depth, max_spawn=max_spawn)
+ 
+     # One subagent_id shared by the progress callback, spawn_requested event and
+     # the live registry; parent_id is set when THIS parent is itself a subagent.
+@@ -295,8 +301,11 @@ def _build_child_agent(
+     delegation_cfg = delegate_tool_config._load_config()
+     # A route's cap applies to a fresh spawn; a continued child keeps its own resolved toolsets. An empty cap was
+     # already refused per task in resolve_task_routes (route_cap_error).
+-    child_toolsets, child_disabled_toolsets = _resolve_child_toolsets(
+-        parent_agent, toolsets or execution_toolsets, effective_role)
++    if no_tools_profile:
++        child_toolsets, child_disabled_toolsets = [], []
++    else:
++        child_toolsets, child_disabled_toolsets = _resolve_child_toolsets(
++            parent_agent, toolsets or execution_toolsets, effective_role)
+     child_prompt = _build_child_system_prompt(
+         workspace_path=_resolve_workspace_hint(parent_agent), role=effective_role,
+         max_spawn_depth=max_spawn, child_depth=child_depth,
+diff --git a/agent/subagents/worker_authority.py b/agent/subagents/worker_authority.py
+index 8e0f505..075b6fd 100644
+--- a/agent/subagents/worker_authority.py
++++ b/agent/subagents/worker_authority.py
+@@ -15,6 +15,8 @@ Profiles:
+   operator authorization binding covers the exact root. A provider-supplied
+   boolean is never authorization on its own, and bound-start does not expose
+   this profile.
++* ``no_tools`` - host-sealed text-only profile with zero tools, toolsets and
++  skills for ordinary bound assignments; takes no root.
+ 
+ A provider-issued root is a request, not authority: the host accepts it only
+ when its real path is inside the parent session's authoritative workspace or
+@@ -37,19 +39,23 @@ from typing import Any, Iterator, Mapping, Optional
+ 
+ #: Capability marker: this host ships sealed worker execution profiles.
+ WORKER_AUTHORITY_V1 = True
++#: Capability marker: this host ships the host-sealed ``no_tools`` bound profile.
++WORKER_AUTHORITY_NO_TOOLS_V1 = True
+ 
+ PROFILE_TOOLS: Mapping[str, frozenset[str]] = {
+     "web": frozenset({"web_search", "web_extract"}),
+     "repo_read": frozenset({"read_file", "search_files"}),
+     "implementation": frozenset({"read_file", "search_files", "write_file", "patch"}),
++    "no_tools": frozenset(),
+ }
+ PROFILE_TOOLSETS: Mapping[str, tuple[str, ...]] = {
+     "web": ("web",),
+     "repo_read": ("file",),
+     "implementation": ("file",),
++    "no_tools": (),
+ }
+ #: Profiles this host is willing to seal for a bound-start child.
+-BOUND_PROFILES: frozenset[str] = frozenset({"web", "repo_read"})
++BOUND_PROFILES: frozenset[str] = frozenset({"no_tools", "web", "repo_read"})
+ _TOOL_SOURCE_TOOLSET: Mapping[str, str] = {
+     "web_search": "web",
+     "web_extract": "web",
+@@ -388,6 +394,11 @@ def resolve_worker_authority(
+         raise WorkerAuthorityError(
+             f"Worker execution profile {profile!r} is not available through bound start; "
+             "no worker was started and parent tools were not inherited.")
++    if profile == "no_tools":
++        if root is not None:
++            raise WorkerAuthorityError(
++                "Worker execution profile 'no_tools' does not take an execution_root; no worker was started.")
++        return WorkerAuthority(profile=profile, allowed_tools=PROFILE_TOOLS[profile])
+     surface = _parent_surface(parent_agent)
+     if not surface:
+         raise WorkerAuthorityError(
+diff --git a/tests/agent/subagents/test_worker_authority_no_tools_host.py b/tests/agent/subagents/test_worker_authority_no_tools_host.py
+new file mode 100644
+index 0000000..d23535b
+--- /dev/null
++++ b/tests/agent/subagents/test_worker_authority_no_tools_host.py
+@@ -0,0 +1,287 @@
++"""SC5 no_tools worker profile: ordinary bound text-only assignments.
++
++A bound proposal may select the host-sealed ``no_tools`` execution profile for
++ordinary assignments that only reason over supplied text. The child is built
++with zero tools, zero toolsets and no skills even though the parent has them;
++every direct dispatch is refused and no root or parent surface is inherited.
++"""
++from __future__ import annotations
++
++import time
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++
++from agent.delegation_provider import DelegationProvider
++from agent.delegation_registry import register_provider, restore_registration
++from agent.subagents import routes
++from agent.subagents.spawn import _build_children
++from agent.subagents.worker_authority import (
++    WORKER_AUTHORITY_NO_TOOLS_V1,
++    WORKER_AUTHORITY_V1,
++    WorkerAuthorityError,
++    bound_worker_authority,
++    resolve_worker_authority,
++    worker_tool_refusal,
++    worker_toolset_names,
++)
++from hermes_constants import hermes_home_key
++
++_SELECTOR = "custom:bound-no-tools-fixture"
++_PROVIDER_CONFIG = {"providers": {"bound-no-tools-fixture": {
++    "base_url": "https://child.invalid/v1", "api_key": "fixture-bound-key"}}}
++_FORBIDDEN_TOOLS = {
++    "read_file", "search_files", "write_file", "patch", "web_search", "web_extract",
++    "terminal", "process_manage", "execute_code", "skills_list", "skill_view",
++    "skill_manage", "manage_connections", "delegate_task", "tool_call", "memory",
++    "tool_search", "tool_describe", "custom_plugin_tool",
++}
++
++
++class _ScopedBoundWorkerProvider(DelegationProvider):
++    name = "bound-no-tools-fixture"
++
++    def __init__(self, document: dict):
++        self.document = dict(document)
++        self.proposed: list[dict] = []
++        self.committed: list[tuple[str, dict]] = []
++
++    def session_routing_v1(self):
++        raise AssertionError("capability marker must be detected without being called")
++
++    def worker_authority_v1(self):
++        raise AssertionError("capability marker must be detected without being called")
++
++    def task_parameters(self, config):
++        return {}
++
++    def route_task(self, task, config):
++        raise AssertionError("the bound path must use propose_bound_start")
++
++    def propose_bound_start(self, task, lookup):
++        self.proposed.append(dict(task))
++        return {
++            "revision": 0, "role": "scout", "alias": "fixture-alias", "selector": _SELECTOR,
++            "model": "Exact/Model", "reasoning_effort": None, **self.document,
++        }
++
++    def commit_bound_start(self, proposal, attempt_id, attestation):
++        self.committed.append(("commit_bound_start", dict(proposal)))
++        return {"attempt_id": attempt_id, "at": 1, "newly_recorded": True}
++
++    def commit_bound_start_observed_v1(self, proposal, attempt_id, attestation):
++        self.committed.append(("commit_bound_start_observed_v1", dict(proposal)))
++        return {"attempt_id": attempt_id, "at": 1, "newly_recorded": True}
++
++    def read_bound_start_receipt(self, proposal, attempt_id, attestation):
++        return {"attempt_id": attempt_id, "at": 1, "newly_recorded": False}
++
++
++def _register(provider):
++    scope = hermes_home_key()
++    register_provider(provider, scope=scope)
++    return lambda: restore_registration(provider.name, provider, None, scope=scope)
++
++
++def _parent(root: Path):
++    from run_agent import AIAgent
++    agent = AIAgent(
++        api_key="fixture-key", base_url="https://openrouter.ai/api/v1", provider="openrouter",
++        api_mode="chat_completions", model="anthropic/claude-sonnet-4.6", platform="cli", quiet_mode=True,
++        skip_context_files=True, skip_memory=True, save_trajectories=False,
++        enabled_toolsets=["web", "file", "terminal", "skills", "code_execution", "connections"],
++        session_id="parent-no-tools", cwd=str(root),
++    )
++    agent._delegation_backend = "bound-no-tools-fixture"
++    return agent
++
++
++def _config(provider, *, legacy=False):
++    entry = {"admission_protocol": "bound-start-v1"}
++    if legacy:
++        entry["legacy_unscoped_bound"] = True
++    return {"backend": provider.name, "backends": {provider.name: entry}}
++
++
++def _resolve(provider, tasks, parent, *, legacy=False):
++    return routes.resolve_task_routes(tasks, _config(provider, legacy=legacy), parent)
++
++
++def _build(routes_, tasks, parent):
++    return _build_children(
++        tasks, [None] * len(tasks), routes_, top_role="leaf", max_iterations=2,
++        parent_agent=parent, live_deleg_id=None, live_writers=[],
++    )
++
++
++def _tool_names(agent):
++    return {tool["function"]["name"] for tool in agent.tools}
++
++
++@pytest.fixture()
++def env(tmp_path, monkeypatch):
++    home = tmp_path / "hermes_home"
++    home.mkdir()
++    (home / "config.yaml").write_text(
++        "prompt_caching:\n  cache_ttl: 5m\nmodel:\n  default: anthropic/claude-sonnet-4.6\n",
++        encoding="utf-8",
++    )
++    monkeypatch.setenv("HERMES_HOME", str(home))
++    root = tmp_path / "workspace" / "repo"
++    root.mkdir(parents=True)
++    (root / "module.py").write_text("VALUE = 42\n", encoding="utf-8")
++    parent = _parent(root)
++    try:
++        with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++            yield SimpleNamespace(home=home, tmp=tmp_path, root=root, parent=parent)
++    finally:
++        parent.close()
++
++
++def test_no_tools_marker_profile_is_sealed_and_strictly_refuses_roots_or_aliases(tmp_path):
++    assert WORKER_AUTHORITY_V1 is True
++    assert WORKER_AUTHORITY_NO_TOOLS_V1 is True
++    assert worker_toolset_names("no_tools") == ()
++    parent = SimpleNamespace(valid_tool_names={"read_file", "terminal", "skills_list"})
++    authority = resolve_worker_authority("no_tools", None, False, parent)
++    assert authority.profile == "no_tools"
++    assert authority.allowed_tools == frozenset()
++    assert authority.root is None
++    assert authority.writes is False and authority.authorized is False
++    for name in sorted(_FORBIDDEN_TOOLS):
++        assert authority.tool_allowed(name) is False
++        refusal = worker_tool_refusal(authority, name, {})
++        assert refusal and "does not allow tool" in refusal, (name, refusal)
++
++    # The sealed profile needs no parent tool surface at all.
++    empty_parent = SimpleNamespace(valid_tool_names=set())
++    assert resolve_worker_authority("no_tools", None, False, empty_parent).allowed_tools == frozenset()
++
++    for root in (str(tmp_path), ""):
++        with pytest.raises(WorkerAuthorityError, match="execution_root"):
++            resolve_worker_authority("no_tools", root, False, parent)
++    for bad in ("No_Tools", "text_only", "no_tools_admin", "NoTools"):
++        with pytest.raises(WorkerAuthorityError, match="Unsupported worker execution profile"):
++            resolve_worker_authority(bad, None, False, parent)
++
++
++def test_bound_no_tools_proposal_seals_authority_and_rejects_missing_root_or_profile(env):
++    provider = _ScopedBoundWorkerProvider({"execution_profile": "no_tools"})
++    restore = _register(provider)
++    try:
++        with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++            resolved, error = _resolve(provider, [{"goal": "compare the supplied excerpts"}], env.parent)
++        assert error is None
++        route, = resolved
++        assert route.error is None, route.error
++        assert route.execution_profile == "no_tools" and route.execution_root is None
++        assert route.legacy_unscoped is False and route.bound_start is not None
++        assert route.worker_authority.profile == "no_tools"
++        assert route.worker_authority.allowed_tools == frozenset()
++        assert route.worker_authority.root is None
++        assert provider.committed == []
++        start = route.bound_start
++        assert start.commit(start.binding.attestation, time.monotonic() + 5)
++        _method, document = provider.committed[-1]
++        assert document["execution_profile"] == "no_tools"
++        assert "execution_root" not in document
++    finally:
++        restore()
++
++    bad_documents = {
++        "root": {"execution_profile": "no_tools", "execution_root": str(env.root)},
++        "null-root": {"execution_profile": "no_tools", "execution_root": None},
++        "unknown-profile": {"execution_profile": "shell_admin"},
++        "case-alias": {"execution_profile": "No_Tools"},
++        "missing-profile": {},
++    }
++    for label, document in bad_documents.items():
++        bad_provider = _ScopedBoundWorkerProvider(document)
++        restore_bad = _register(bad_provider)
++        try:
++            with patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG):
++                resolved, error = _resolve(bad_provider, [{"goal": label}], env.parent)
++            assert error is None
++            route, = resolved
++            assert route.error, (label, route.execution_profile)
++            assert route.bound_start is None
++            assert route.worker_authority is None
++            assert route.legacy_unscoped is False
++            assert bad_provider.committed == []
++        finally:
++            restore_bad()
++
++
++def test_real_bound_no_tools_child_has_zero_tools_no_skills_no_parent_access_and_no_network(env):
++    from agent.system_prompt import _auto_load_parts, _skills_prompt
++    from tools.calls import handle_function_call
++
++    parent, root, tmp = env.parent, env.root, env.tmp
++    assert {"read_file", "write_file", "terminal", "skills_list", "execute_code"} <= parent.valid_tool_names
++    assert parent.enabled_toolsets == ["web", "file", "terminal", "skills", "code_execution", "connections"]
++    parent_names = set(parent.valid_tool_names)
++    parent_toolsets = list(parent.enabled_toolsets)
++
++    provider = _ScopedBoundWorkerProvider({"execution_profile": "no_tools"})
++    restore = _register(provider)
++    try:
++        with (
++            patch("socket.socket.connect", side_effect=AssertionError("no network during fixture")),
++            patch("socket.socket.connect_ex", side_effect=AssertionError("no network during fixture")),
++            patch("hermes_cli.runtime_provider.load_config", return_value=_PROVIDER_CONFIG),
++        ):
++            resolved, error = _resolve(provider, [{"goal": "compare the supplied excerpts"}], parent)
++            assert error is None
++            route, = resolved
++            assert route.error is None, route.error
++            children, build_error = _build([route], [{"goal": "compare the supplied excerpts"}], parent)
++            assert build_error is None
++            assert len(children) == 1
++            _, _, child = children[0]
++            try:
++                assert _tool_names(child) == set()
++                assert child.tools == []
++                assert child.valid_tool_names == set()
++                assert child.enabled_toolsets == []
++                assert child._delegate_role == "leaf"
++                assert child._worker_authority is route.worker_authority
++                assert child._delegate_bound_start is route.bound_start
++                assert child._delegate_resume["toolsets"] == []
++                assert _skills_prompt(child) == ""
++                assert _auto_load_parts(child) == []
++                # Parent tool surface and toolsets are untouched; nothing was inherited.
++                assert parent.valid_tool_names == parent_names
++                assert parent.enabled_toolsets == parent_toolsets
++
++                with bound_worker_authority(child._worker_authority):
++                    for name, args in (
++                        ("read_file", {"path": str(root / "module.py")}),
++                        ("search_files", {"path": str(root), "pattern": "VALUE"}),
++                        ("write_file", {"path": str(root / "new.py"), "content": "x = 1\n"}),
++                        ("patch", {"path": str(root / "module.py"), "old_string": "VALUE", "new_string": "OTHER"}),
++                        ("web_search", {"query": "fixture"}),
++                        ("web_extract", {"urls": ["https://example.invalid/"]}),
++                        ("terminal", {"command": "echo should-not-run"}),
++                        ("process_manage", {"action": "list"}),
++                        ("execute_code", {"code": "print('should-not-run')"}),
++                        ("manage_connections", {"action": "list"}),
++                        ("skills_list", {}),
++                        ("skill_view", {"name": "anything"}),
++                        ("skill_manage", {"action": "list"}),
++                        ("delegate_task", {"tasks": [{"goal": "nested"}]}),
++                        ("tool_call", {"name": "read_file", "arguments": {"path": str(root / "module.py")}}),
++                        ("memory", {"content": "should-not-write"}),
++                        ("custom_plugin_tool", {}),
++                    ):
++                        refused = handle_function_call(
++                            name, args, task_id="no-tools-dispatch", session_id="parent-no-tools")
++                        assert "does not allow tool" in refused, (name, refused)
++                    assert not (root / "new.py").exists()
++                    assert (root / "module.py").read_text(encoding="utf-8") == "VALUE = 42\n"
++            finally:
++                child.close()
++        assert provider.committed == []
++    finally:
++        restore()

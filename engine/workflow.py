@@ -15,7 +15,7 @@ API
     Start a new run in ``planned`` with every required check explicitly
     ``not_verified``.  A proposal or model report is not verification.
 ``transition(run, action, *, actor="agent", check=None, outcome=None,
-updated_artifact=None)``
+updated_artifact=None, judge_verdict=None)``
     Return a new run dict; the input run and all nested values are never
     mutated.  Invalid or unauthorized operations raise ``WorkflowError``
     (a ``ValueError``) and leave the input untouched: failure is closed.
@@ -43,16 +43,18 @@ A run is JSON-compatible metadata::
 
 ``artifact`` is matched by exact string equality and ``revision`` by exact
 integer equality.  A new artifact or revision therefore cannot inherit old
-evidence or approval.  This pure module accepts any non-empty artifact string;
-the package adapter (``workflow_store``) restricts it to a lowercase
-64-character SHA-256 digest.  That restriction is syntax and identity only:
-it does not claim the adapter hashed any bytes or that a check ran.
-``transition`` has no revision-changing action: create a new run for a new
-revision.  A new ``artifact`` through ``updated_artifact`` (or ``revise``)
-resets every check to ``not_verified``, clears ``approval``,
-and returns to ``building`` (or stays ``planned`` before work began).  Evidence
-is invalidated wholesale rather than marked stale.  No signature is invented
-here; scope is bound by exact artifact digest and revision fields.
+evidence or approval.  This pure module accepts any non-blank artifact string
+and preserves surrounding whitespace exactly; the package adapter
+(``workflow_store``) restricts it to a lowercase 64-character SHA-256 digest.
+That restriction is syntax and identity only: it does not claim the adapter
+hashed any bytes or that a check ran.  ``transition`` has no revision-changing
+action: create a new run for a new revision.  A new ``artifact`` through
+``updated_artifact`` (or ``revise``) resets every check to ``not_verified``,
+clears any judge verdict and approval, and enters the next state: ``start`` -> ``building``,
+``submit`` -> ``verifying``, ``revise`` -> ``building`` (or ``planned`` when
+no work had begun).  Evidence is invalidated wholesale rather than marked
+stale.  No signature is invented here; scope is bound by exact artifact digest
+and revision fields.
 
 Trusted actor boundary
 ----------------------
@@ -60,14 +62,19 @@ The pure function cannot authenticate who is calling it.  ``actor`` is an
 adapter-supplied role label controlled by a trusted boundary, never an API
 token or a caller-asserted privilege:
 
-* ``"agent"`` (default): model/worker lifecycle reports only.  It may start,
-  submit, request review, block/resume, revise an artifact, and report a check
-  as ``not_verified`` or ``blocked``.  It may not record ``pass``/``fail`` and
-  may not approve.
+* ``"agent"`` (default): model/worker lifecycle reports only.  Pure rules let an
+  agent-boundary caller start, submit, request review, complete, block/resume, and revise
+  an artifact.  An agent may report a check as ``not_verified`` or ``blocked``
+  only while that check holds fresh or agent-owned evidence; it may never
+  overwrite a host/operator ``pass``, ``fail``, or revocation, record
+  ``pass``/``fail``, or approve.  The packaged Orchestra tool surface exposes
+  only lifecycle actions and does not expose ``record_check`` at all; its
+  ``agent_step`` adapter refuses that action for agent callers.
 * ``"host"``: trusted host-side check recorder.  It may record all four check
   outcomes and perform lifecycle actions, but may not approve.
 * ``"operator"``: trusted human operator surface.  It may record checks and is
-  the only actor allowed to perform human approval (``review -> ready``).
+  the only actor allowed to record an external judge verdict or perform human
+  approval (``review -> ready``). Recording a verdict is not approval.
 
 The adapter must hard-code ``actor="agent"`` on agent-facing tool calls and
 must never forward an agent/user-supplied actor string.  A host check recorder
@@ -83,11 +90,14 @@ Check outcomes
                moves the run to ``blocked`` (source ``verifying``).
 ``not_verified`` no accepted proof yet (initial value, or a host/operator
                revocation of an earlier pass); stays ``verifying``.
-``blocked``    verification could not be completed; any actor may report it
-               for a check while verifying, and it moves the run to ``blocked``.
+``blocked``    verification could not be completed.  A host/operator may report
+               it for a check while verifying; an agent may report it only
+               where it holds fresh or agent-owned check evidence; it moves the
+               run to ``blocked``.
 
 Malformed outcomes, unknown checks, unknown actors, missing prerequisites,
-wrong-state actions, and extra/inapplicable arguments all fail closed.
+wrong-state actions, unknown run/evidence fields, and extra/inapplicable
+arguments all fail closed.
 
 Explicit transitions
 -------------------
@@ -102,19 +112,28 @@ From ``verifying``:
     ``request_review`` -> ``review`` only when every required check is
         ``pass``.
 From ``review``:
+    ``record_judge_verdict`` (operator only) associates a report digest and
+        decision with the exact artifact and reviewed run version. A pass
+        stays in review; rework or stop blocks that run. It records a human's
+        attestation, not a verified judge identity or report execution.
     ``approve`` (actor ``operator`` only) -> ``ready`` only when every check
         is ``pass``; records approval for the exact current artifact/revision.
 From ``planned``, ``building``, ``verifying``, or ``review``:
     ``block`` -> ``blocked`` with ``blocked_from`` set to the source state.
 From ``blocked``:
     ``resume`` -> the saved ``blocked_from`` state (failed check evidence
-        remains until a host/operator replaces it).
+        remains until a host/operator replaces it). A recorded rework or stop
+        verdict refuses resume; rework needs a new artifact and stop ends the run.
 From any valid state, including ``blocked`` and ``ready``:
-    ``revise`` with a different, non-empty ``updated_artifact`` -> ``planned``
+    ``revise`` (unless stopped by a recorded judge verdict) with a different,
+        non-empty ``updated_artifact`` -> ``planned``
         if no work had begun (source ``planned`` or blocked-from-``planned``),
         otherwise ``building``; clears all checks and approval.
 
-``ready`` has no completion/release action.  For ``ship`` it means only that
+The owning session can report ``complete`` from ``verifying`` or ``review``
+without changing checks or granting approval. Known failed or blocked checks
+prevent completion. The store enforces any required hosted judge policy.
+``ready`` has no completion/release action. For ``ship`` it means only that
 the operator approved this exact artifact and revision for release handoff;
 no human approval is inferred from an agent call.  ``check`` and ``outcome``
 are accepted only by ``record_check``; ``updated_artifact`` only by
@@ -129,6 +148,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+import re
 from types import MappingProxyType
 from typing import Any, Final
 
@@ -140,6 +160,7 @@ __all__ = [
     "catalog",
     "create",
     "transition",
+    "validate_run",
 ]
 
 STATES: Final[tuple[str, ...]] = (
@@ -148,10 +169,14 @@ STATES: Final[tuple[str, ...]] = (
     "verifying",
     "review",
     "ready",
+    "complete",
     "blocked",
 )
 ACTORS: Final[tuple[str, ...]] = ("agent", "host", "operator")
 OUTCOMES: Final[tuple[str, ...]] = ("pass", "fail", "not_verified", "blocked")
+JUDGE_DECISIONS = ("pass", "rework", "stop")
+_REPORT_DIGEST = re.compile(r"[0-9a-f]{64}")
+_JUDGE_KEYS = {"artifact", "revision", "decision", "report_digest", "reviewed_version", "recorded_by"}
 
 _RUN_KEYS: Final[tuple[str, ...]] = (
     "workflow",
@@ -185,7 +210,9 @@ _ACTIONS: Final[tuple[str, ...]] = (
     "submit",
     "record_check",
     "request_review",
+    "record_judge_verdict",
     "approve",
+    "complete",
     "block",
     "resume",
     "revise",
@@ -330,10 +357,37 @@ def _validate_approval(approval: Any, artifact: str, revision: int) -> None:
     )
     _require(approval["actor"] == "operator", "approval actor must be operator")
     _require(
-        approval["artifact"] == artifact and approval["revision"] == revision,
+        _is_revision(approval["revision"]) and approval["revision"] == revision
+        and approval["artifact"] == artifact,
         "approval is scoped to a different artifact or revision",
     )
     _require(approval["decision"] == "approved", "approval decision is invalid")
+
+
+def _judge_decision(record, artifact, revision):
+    _require(type(record) is dict and record.keys() in (_JUDGE_KEYS, _JUDGE_KEYS | {"judge"}),
+             "Invalid judge verdict record.")
+    _require(record["artifact"] == artifact and _is_revision(record["revision"]) and record["revision"] == revision,
+             "Judge verdict is scoped to a different artifact or policy revision.")
+    _require(_is_revision(record["reviewed_version"]) and record["reviewed_version"] >= 1,
+             "Judge verdict must name an exact run version.")
+    if "judge" in record:
+        from .policy import ALIAS, EFFORTS, MODEL, PROVIDER, valid_identifier
+
+        judge = record["judge"]
+        _require(record["recorded_by"] == "workflow_judge" and type(judge) is dict
+                 and judge.keys() == {"source", "alias", "provider", "model", "reasoning_effort"}
+                 and judge["source"] in ("primary", "fallback", "main")
+                 and (judge["alias"] is None if judge["source"] == "main" else valid_identifier(judge["alias"], ALIAS))
+                 and valid_identifier(judge["provider"], PROVIDER) and valid_identifier(judge["model"], MODEL)
+                 and judge["reasoning_effort"] in (*EFFORTS, None), "Invalid Workflow Judge provenance.")
+    else:
+        _require(record["recorded_by"] == "operator", "An external verdict must be recorded by an operator.")
+    digest = record["report_digest"]
+    _require(type(digest) is str and _REPORT_DIGEST.fullmatch(digest) is not None,
+             "Use a lowercase 64-character SHA-256 digest for the judge report.")
+    _require(record["decision"] in JUDGE_DECISIONS, "Judge decision must be pass, rework, or stop.")
+    return record["decision"]
 
 
 def _validate_run(run: Any) -> _WorkflowSpec:
@@ -341,6 +395,8 @@ def _validate_run(run: Any) -> _WorkflowSpec:
     _require(isinstance(run, dict), "run must be a dict")
     missing = [key for key in _RUN_KEYS if key not in run]
     _require(not missing, f"run is missing required keys: {missing}")
+    extra = [key for key in run if key not in _RUN_KEYS]
+    _require(not extra, f"run contains unsupported keys: {extra}")
 
     workflow_id = run["workflow"]
     _require(
@@ -362,11 +418,13 @@ def _validate_run(run: Any) -> _WorkflowSpec:
 
     evidence = run["evidence"]
     _require(
-        isinstance(evidence, dict) and set(evidence) == set(_EVIDENCE_KEYS),
+        isinstance(evidence, dict) and evidence.keys() in (set(_EVIDENCE_KEYS), set(_EVIDENCE_KEYS) | {"judge_verdict"}),
         "evidence has an invalid shape",
     )
     _require(
-        evidence["artifact"] == artifact and evidence["revision"] == revision,
+        evidence["artifact"] == artifact
+        and _is_revision(evidence["revision"])
+        and evidence["revision"] == revision,
         "evidence scope does not match the run artifact/revision",
     )
     checks = evidence["checks"]
@@ -394,9 +452,10 @@ def _validate_run(run: Any) -> _WorkflowSpec:
         )
 
     outcomes = tuple(cell["outcome"] for cell in checks.values())
+    fresh = all(cell["outcome"] == "not_verified" and cell["actor"] is None for cell in checks.values())
     if state in ("planned", "building"):
         _require(
-            all(outcome == "not_verified" for outcome in outcomes),
+            fresh,
             "planned/building runs must not carry recorded evidence",
         )
     if state in ("review", "ready"):
@@ -404,9 +463,12 @@ def _validate_run(run: Any) -> _WorkflowSpec:
             all(outcome == "pass" for outcome in outcomes),
             "review/ready requires every required check to pass",
         )
+    if state == "complete":
+        _require(not any(outcome in ("fail", "blocked") for outcome in outcomes),
+                 "cannot complete with failed or blocked checks")
     if state == "blocked" and blocked_from in ("planned", "building"):
         _require(
-            all(outcome == "not_verified" for outcome in outcomes),
+            fresh,
             "blocked planning/building run cannot carry recorded evidence",
         )
     if state == "blocked" and blocked_from == "review":
@@ -419,6 +481,15 @@ def _validate_run(run: Any) -> _WorkflowSpec:
         _require(approval is not None, "ready requires operator approval")
     else:
         _require(approval is None, "approval is only valid in the ready state")
+
+    if "judge_verdict" in evidence:
+        decision = _judge_decision(evidence["judge_verdict"], artifact, revision)
+        from_submission = evidence["judge_verdict"]["recorded_by"] == "workflow_judge" and (
+            (state == "verifying" and decision == "pass") or (state == "blocked" and blocked_from == "verifying")
+        )
+        _require(from_submission or (state == "blocked" and blocked_from == "review") or
+                 (decision == "pass" and state in {"review", "ready", "complete"}),
+                 "Judge verdict does not match the run state.")
 
     return spec
 
@@ -462,6 +533,23 @@ def create(workflow: str, artifact: str, revision: int) -> dict[str, Any]:
     }
 
 
+def validate_run(run: Any) -> dict:
+    """Validate a run mapping and return an independent copy in canonical shape."""
+    _validate_run(run)
+    return deepcopy(run)
+
+
+_OPERATOR_STATES = {"record_check": "verifying", "approve": "review"}
+
+
+def operator_actions(run: dict[str, Any]) -> list[str]:
+    """List evidence actions for a validated run under its current policy."""
+    actions = [action for action, state in _OPERATOR_STATES.items() if run["state"] == state]
+    if run["state"] == "review" and "judge_verdict" not in run["evidence"]:
+        actions.insert(0, "record_judge_verdict")
+    return actions
+
+
 def transition(
     run: dict[str, Any],
     action: str,
@@ -470,6 +558,7 @@ def transition(
     check: str | None = None,
     outcome: str | None = None,
     updated_artifact: str | None = None,
+    judge_verdict: dict | None = None,
 ) -> dict[str, Any]:
     """Apply one explicit workflow action and return a new validated run.
 
@@ -486,6 +575,12 @@ def transition(
         isinstance(actor, str) and actor in ACTORS,
         f"unknown actor: {actor!r}",
     )
+    _require(action == "record_judge_verdict" or judge_verdict is None,
+             "Judge verdict data is only accepted when recording a verdict.")
+    prior_verdict = run["evidence"].get("judge_verdict", {}).get("decision")
+    _require(not (action == "resume" and prior_verdict in {"rework", "stop"}),
+             "A negative judge verdict cannot be resumed on the same artifact.")
+    _require(not (action == "revise" and prior_verdict == "stop"), "The judge marked this run stopped; archive it.")
 
     if action == "record_check":
         _require(
@@ -504,6 +599,11 @@ def transition(
             _require(
                 outcome in ("not_verified", "blocked"),
                 "agent may only report not_verified or blocked for a check",
+            )
+            current = run["evidence"]["checks"][check]
+            _require(
+                current["actor"] in (None, "agent") and current["outcome"] in ("not_verified", "blocked"),
+                "agent cannot overwrite host/operator check evidence",
             )
     else:
         _require(
@@ -554,7 +654,7 @@ def transition(
 
     elif action == "record_check":
         _require(
-            state == "verifying",
+            state == _OPERATOR_STATES["record_check"],
             f"cannot record checks from state {state!r}",
         )
         new_run["evidence"]["checks"][check] = {
@@ -576,9 +676,24 @@ def transition(
         )
         new_run["state"] = "review"
 
+    elif action == "record_judge_verdict":
+        _require(actor in ("operator", "host"), "Only an operator or the Workflow Judge host can record a judge report.")
+        submitted = actor == "host" and state == "verifying" and not any(
+            cell["outcome"] in ("fail", "blocked") for cell in run["evidence"]["checks"].values()
+        )
+        _require((state == "review" or submitted) and prior_verdict is None,
+                 "A judge report can only be recorded once per artifact in review or eligible verification.")
+        decision = _judge_decision(judge_verdict, run["artifact"], run["revision"])
+        _require((actor == "host") == (judge_verdict["recorded_by"] == "workflow_judge"),
+                 "Only an operator may attest an external verdict; a hosted verdict needs Workflow Judge provenance.")
+        new_run["evidence"]["judge_verdict"] = deepcopy(judge_verdict)
+        if decision != "pass":
+            new_run["state"] = "blocked"
+            new_run["blocked_from"] = state
+
     elif action == "approve":
         _require(
-            state == "review",
+            state == _OPERATOR_STATES["approve"],
             f"cannot approve from state {state!r}",
         )
         _require(
@@ -592,6 +707,11 @@ def transition(
             "revision": new_run["revision"],
             "decision": "approved",
         }
+
+    elif action == "complete":
+        _require(actor == "agent", "completion is reported by the owning session")
+        _require(state in ("verifying", "review"), f"cannot complete from state {state!r}")
+        new_run["state"] = "complete"
 
     elif action == "block":
         _require(

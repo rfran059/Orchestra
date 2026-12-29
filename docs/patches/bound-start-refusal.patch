@@ -1,0 +1,14 @@
+diff --git a/agent/subagents/routes.py b/agent/subagents/routes.py
+--- a/agent/subagents/routes.py
++++ b/agent/subagents/routes.py
+@@ -398,6 +398,10 @@ def _bound_task_route(backend, invoke, payload, lookup):
+     if hermes_home_key(get_hermes_home()) != home:
+         raise DelegationRouteError("Bound child proposal changed profiles.")
+     document = proposal.copy() if type(proposal) is dict else None
++    if document is not None and document.keys() == {"refusal"}:
++        refusal = document["refusal"]
++        if type(refusal) is str and refusal == "admission_limit":
++            raise DelegationRouteError("The delegation backend refused a bound start (admission_limit).")
+     if document is None or document.keys() != set(_BOUND_PROPOSAL_FIELDS):
+         raise DelegationRouteError("Invalid bound-start proposal from the delegation backend.")
+     revision, role, alias, selector, model, effort = (document[k] for k in _BOUND_PROPOSAL_FIELDS)

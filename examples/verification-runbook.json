@@ -1,0 +1,116 @@
+{
+  "schema": "orchestra.verification-runbook-plan.v1",
+  "project": "Orchestra",
+  "runbook": {
+    "launch": {
+      "summary": "Run the checkout verification entry point from the repository root.",
+      "command": "python -B scripts/verify.py",
+      "expected": "The command reports portable checkout check results without loading a live Hermes profile; it is not an Electron or live-provider proof."
+    },
+    "doctor": {
+      "summary": "Inspect startup-context metadata and the declared checkout check suite.",
+      "command": "python -B -m scripts.project_workflow doctor --repo .",
+      "expected": "The doctor reports metadata observations and declared coverage; it does not run the declared checks or inspect a live profile."
+    },
+    "evidence": {
+      "summary": "Record one explicit local check with a checkout binding.",
+      "command": "python -B -m scripts.project_workflow evidence --repo . --kind test --bind-checkout -- python -B -m scripts.run_unittest tests -p test_verification_runbook.py --require-all",
+      "expected": "The command prints a versioned JSON record that binds the checkout bytes and preserves the check exit code; save it outside the checked tree."
+    },
+    "cleanup": {
+      "summary": "Remove operator-created temporary fixture directories, then inspect the checkout for leftover generated output.",
+      "command": "python -B -m scripts.project_workflow scope --repo .",
+      "expected": "The scope report lists no temporary fixture or generated verification output; saved evidence stays where the operator placed it."
+    }
+  },
+  "features": [
+    {
+      "id": "harness-doctor",
+      "title": "Checkout harness doctor",
+      "user_path": [
+        "Open an unfamiliar checkout root",
+        "Inspect instruction metadata and the declared local check suite"
+      ],
+      "drive": [
+        "Run python -B -m scripts.project_workflow doctor --repo .",
+        "Read the observed metadata rows and declared suite coverage"
+      ],
+      "subfeatures": [
+        "Startup instruction metadata inventory",
+        "Declared check-suite coverage inspection"
+      ],
+      "gotchas": [
+        "Doctor inspection does not run the declared checks",
+        "Metadata observations are limited to the checkout and supplied directories"
+      ],
+      "locator": "tests/test_harness_doctor.py",
+      "proof": "Tests context-metadata inventory and declared check-suite inspection offline without reading instruction bodies or running checks."
+    },
+    {
+      "id": "route-check",
+      "title": "Offline route check",
+      "user_path": [
+        "Open the policy examples used for route expectations",
+        "Compare declared route expectations with an explicit offline policy"
+      ],
+      "drive": [
+        "Run python -B -m scripts.project_workflow route-check --policy examples/route-check-policy.json --manifest examples/route-check-cases.json",
+        "Read the reported route decision and refusal reasons"
+      ],
+      "subfeatures": [
+        "Explicit policy and case validation",
+        "Route expectation comparison without provider calls"
+      ],
+      "gotchas": [
+        "The command does not contact a provider or load a live Hermes profile",
+        "Route expectations are only as current as the supplied offline fixture"
+      ],
+      "locator": "tests/test_route_check.py",
+      "proof": "Offline route-check tests compare declared expectations against the route checker without provider calls."
+    },
+    {
+      "id": "verification-runbook",
+      "title": "Verification runbook and feature map renderer",
+      "user_path": [
+        "Open the repository examples directory",
+        "Read examples/verification-runbook.json as the declarative spec"
+      ],
+      "drive": [
+        "Run python -B -m scripts.verification_runbook --plan examples/verification-runbook.json",
+        "Inspect the JSON map of relative Markdown paths and page contents on stdout"
+      ],
+      "subfeatures": [
+        "Plan-only runbook root with Launch, Doctor, Evidence, Cleanup, and feature index",
+        "Per-feature pages with user path, driving steps, sub-features, gotchas, locator, and proof"
+      ],
+      "gotchas": [
+        "The renderer writes no files and runs no commands; the operator decides where to save the pages",
+        "Recorded state is operator-supplied only and never transfers proof or approval"
+      ],
+      "locator": "tests/test_verification_runbook.py",
+      "proof": "Checks deterministic map output, malicious-input refusals, and that rendering writes and executes nothing; it does not verify a live project."
+    },
+    {
+      "id": "workflow-lifecycle",
+      "title": "Workflow lifecycle gate",
+      "user_path": [
+        "Open the workflow lifecycle gate tests and local fixtures",
+        "Inspect the gate checks that bind artifacts, checks, and verdicts"
+      ],
+      "drive": [
+        "Run python -B -m scripts.run_unittest tests -p test_workflow_lifecycle_gate.py --require-all",
+        "Read the unittest result and relate it to the local fixture evidence"
+      ],
+      "subfeatures": [
+        "Exact artifact and revision binding",
+        "Refusal when required evidence or a verdict is missing"
+      ],
+      "gotchas": [
+        "Fixture coverage is not an isolated native-session trial",
+        "A passing local check never grants human authorization"
+      ],
+      "locator": "tests/test_workflow_lifecycle_gate.py",
+      "proof": "Exercises workflow lifecycle gates over local fixtures without loading a live profile or dispatching workers."
+    }
+  ]
+}

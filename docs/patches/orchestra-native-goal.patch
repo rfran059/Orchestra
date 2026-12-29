@@ -1,0 +1,181 @@
+diff --git a/hermes_cli/goals/manager.py b/hermes_cli/goals/manager.py
+index a0a7981d98..20125cbcd3 100644
+--- a/hermes_cli/goals/manager.py
++++ b/hermes_cli/goals/manager.py
+@@ -796,6 +796,42 @@ def save_goal(session_id: str, state: GoalState, *, new_blocker: bool = False) -
+         logger.debug("GoalManager: set_meta failed: %s", exc)
+ 
+ 
++def ensure_native_goal(session_id: str, text: str) -> str:
++    """Create a native goal without replacing an active or paused round, then verify readback."""
++    headline, contract = parse_contract(text)
++    goal = headline or contract.outcome
++    if not goal:
++        return "invalid"
++    db = _get_session_db()
++    if db is None:
++        return "not_verified"
++    meta, key = db.state_meta, _meta_key(session_id)
++    desired = GoalState(goal=goal, contract=contract, created_at=time.time())
++
++    def classify(raw):
++        previous = GoalState.from_json(raw)
++        if previous.status in {"active", "paused"}:
++            return "reused" if (previous.goal, previous.contract) == (goal, contract) else "conflict"
++        return "terminal" if previous.status in {"done", "cleared"} else "not_verified"
++
++    try:
++        prior = meta.get(key)
++        if prior is None:
++            written = meta.insert_if_absent(key, desired.to_json())
++        else:
++            status = classify(prior)
++            if status != "terminal":
++                return status
++            written = meta.replace(key, prior, desired.to_json())
++        readback = meta.get(key)
++        if written:
++            return "created" if readback == desired.to_json() else "not_verified"
++        return classify(readback) if readback is not None else "not_verified"
++    except Exception:
++        logger.debug("Could not ensure the native goal", exc_info=True)
++        return "not_verified"
++
++
+ def clear_goal(session_id: str) -> None:
+     """Mark a goal cleared in the DB (preserved for audit, status=cleared)."""
+     state = load_goal(session_id)
+diff --git a/hermes_cli/plugins_context.py b/hermes_cli/plugins_context.py
+index b5dbcd6cda..031f1bb540 100644
+--- a/hermes_cli/plugins_context.py
++++ b/hermes_cli/plugins_context.py
+@@ -593,6 +593,25 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
+         return self._register_entry("command", clean, self._manager._plugin_commands, entry,
+                                     "Plugin %s registered command: /%s", clean)
+ 
++    def ensure_session_goal(self, session_id: str, text: str) -> dict[str, Any]:
++        """Ensure a native goal in the bound owning chat, without starting a new turn."""
++        from agent.delegation_context import is_delegated_child_context
++        from gateway.session_context import bound_session_env
++        from tools.context import hosted_tool_refusal
++
++        def result(status):
++            return {"status": status, "changed": status == "created", "kickoff_queued": False}
++
++        owner = bound_session_env("HERMES_SESSION_ID")
++        if (not owner or session_id != owner or is_delegated_child_context() or hosted_tool_refusal("goal")
++                or bound_session_env("HERMES_SESSION_SOURCE") in {"acp", "cron", "kanban"}):
++            return result("unsupported")
++        if (not isinstance(text, str) or not text.strip() or len(text) > 8192
++                or any(not ch.isprintable() and ch not in "\n\t\r" for ch in text)):
++            return result("invalid")
++        from hermes_cli.goals.manager import ensure_native_goal
++        return result(ensure_native_goal(owner, text))
++
+     def dispatch_tool(self, tool_name: str, args: dict, **kwargs) -> Any:
+         """Dispatch a tool call through the registry with the parent agent (when available)
+         resolved automatically; returns the handler's JSON string. ``kwargs`` forward to dispatch."""
+diff --git a/persistence/housekeeping/state_meta.py b/persistence/housekeeping/state_meta.py
+index 9fef0ef95e..0f13d65996 100644
+--- a/persistence/housekeeping/state_meta.py
++++ b/persistence/housekeeping/state_meta.py
+@@ -41,6 +41,10 @@ class StateMetaRepository(Protocol):
+         """Upsert ``key`` to ``value`` in this scope: a first write creates, a later write overwrites, and a following ``get`` reads the latest value. Empty ``key`` raises ``ValueError`` before any store access; a read-only assembly refuses with a typed store error and writes nothing."""
+         ...
+ 
++    def insert_if_absent(self, key: str, value: str) -> bool:
++        """Atomically insert a core key that does not exist; never replace an existing value."""
++        ...
++
+     def replace(self, key: str, expected: str, value: str) -> bool:
+         """Compare-and-set: write ``value`` only when ``key`` still holds exactly ``expected``; ``True`` when it wrote,
+         ``False`` (nothing written) when the key holds anything else or was never set. The check and the write are one
+diff --git a/persistence/sqlite/housekeeping/state_meta.py b/persistence/sqlite/housekeeping/state_meta.py
+index f9cf0d1bda..bc927f7917 100644
+--- a/persistence/sqlite/housekeeping/state_meta.py
++++ b/persistence/sqlite/housekeeping/state_meta.py
+@@ -30,6 +30,15 @@ class SQLiteStateMetaRepository:
+         with translated():
+             self._store.holder().set_meta(key, value)
+ 
++    def insert_if_absent(self, key: str, value: str) -> bool:
++        if not key:
++            raise ValueError("state_meta key must be non-empty")
++        with translated():
++            holder = self._store.holder()
++            return holder._execute_write(lambda conn: conn.execute(
++                "INSERT INTO state_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING", (key, value)
++            ).rowcount == 1)
++
+     def replace(self, key: str, expected: str, value: str) -> bool:
+         if not key:
+             raise ValueError("state_meta key must be non-empty")
+diff --git a/tests/hermes_cli/test_plugin_native_goal.py b/tests/hermes_cli/test_plugin_native_goal.py
+new file mode 100644
+index 0000000000..33f428807e
+--- /dev/null
++++ b/tests/hermes_cli/test_plugin_native_goal.py
+@@ -0,0 +1,63 @@
++"""Plugin goal creation uses the native store in the current host and owning chat."""
++
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++import tempfile
++import unittest
++from unittest.mock import patch
++
++from gateway.session_context import scoped_current_session_id
++from hermes_cli.goals import manager as goals
++from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
++from hermes_constants import reset_hermes_home_override, set_hermes_home_override
++
++
++class PluginNativeGoalTests(unittest.TestCase):
++    def setUp(self):
++        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="native-goal-"))).resolve()
++        token = set_hermes_home_override(root)
++        self.addCleanup(reset_hermes_home_override, token)
++        self.enterContext(patch.object(goals, "_DB_CACHE", {}))
++        self.addCleanup(lambda: [store.close() for store in goals._DB_CACHE.values()])
++        manifest = PluginManifest(name="orchestra", version="0.0", description="Fixture", author="Fixture",
++                                  requires_env=None, optional_env=None, provides_tools=[], provides_hooks=[],
++                                  source="local", path=root, kind="native", key="orchestra")
++        self.ctx = PluginContext(manifest, PluginManager(scope_key="native-goal-smoke", owner_home=str(root)))
++        self.home = root
++
++    def ensure(self, owner, goal):
++        with scoped_current_session_id(owner):
++            return self.ctx.ensure_session_goal(owner, goal)
++
++    def test_requires_bound_owning_session_and_ignores_ambient_environment(self):
++        with patch.dict("os.environ", {"HERMES_SESSION_ID": "unbound"}):
++            self.assertEqual("unsupported", self.ctx.ensure_session_goal("unbound", "Do not create this")["status"])
++        with scoped_current_session_id("owner"):
++            self.assertEqual("unsupported", self.ctx.ensure_session_goal("another", "Do not create this")["status"])
++        self.assertIsNone(goals.load_goal("unbound"))
++        self.assertIsNone(goals.load_goal("another"))
++
++    def test_creates_native_goal_with_readback_and_preserves_unrelated_goal(self):
++        text = "Verify the imported mesh\nverify: acceptance evidence\nscope: approved fixture\nstop: proof failed"
++        result = self.ensure("owner", text)
++        self.assertEqual({"status": "created", "changed": True, "kickoff_queued": False}, result)
++        state = goals.load_goal("owner")
++        name, contract = goals.parse_contract(text)
++        self.assertEqual((name, contract, "active"), (state.goal, state.contract, state.status))
++        self.assertEqual("reused", self.ensure("owner", text)["status"])
++        self.assertEqual("conflict", self.ensure("owner", "An unrelated objective")["status"])
++        self.assertEqual(state.to_json(), goals.load_goal("owner").to_json())
++        self.assertIsNone(goals.load_goal("another"))
++
++    def test_concurrent_different_goals_do_not_overwrite(self):
++        def create(text):
++            token = set_hermes_home_override(self.home)
++            try:
++                return text, self.ensure("owner", text)["status"]
++            finally:
++                reset_hermes_home_override(token)
++
++        with ThreadPoolExecutor(2) as executor:
++            results = list(executor.map(create, ["First objective", "Second objective"]))
++        self.assertCountEqual([outcome for _, outcome in results], ["created", "conflict"])
++        self.assertEqual(next(text for text, outcome in results if outcome == "created"), goals.load_goal("owner").goal)
