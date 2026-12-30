@@ -23,7 +23,7 @@ PAYLOAD = {
 
 class CandidatePackageTests(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(TemporaryDirectory()))
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.repo, self.installed, self.desktop = (root / name for name in ("repo", "installed", "desktop-copy"))
         self.repo.mkdir()
         self.git("init", "--quiet")

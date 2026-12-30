@@ -1,5 +1,6 @@
 """SQLite workflow judge, artifact binding, and the owner approval boundary."""
 from hashlib import sha256
+import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,6 +9,8 @@ from engine.review_judge import Binding, JudgeNotVerified
 from engine.state import Conflict, Refused, State
 from engine.workflow import catalog
 from engine.workflow_store import WorkflowStore
+
+_HERMES_INSTALLED = importlib.util.find_spec("agent") is not None
 
 
 class WorkflowJudgeStoreTests(unittest.TestCase):
@@ -118,6 +121,7 @@ class WorkflowJudgeStoreTests(unittest.TestCase):
         self.assertEqual(reviewed["evidence"], done["evidence"])
         self.assertIsNone(done["evidence"]["approval"])
 
+    @unittest.skipUnless(_HERMES_INSTALLED, "requires the installed Hermes host package")
     def test_workflow_tool_demands_real_host_consent_and_never_accepts_a_model_flag(self):
         import json
         from unittest.mock import patch

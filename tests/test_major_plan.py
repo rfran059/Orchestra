@@ -1,5 +1,6 @@
 """Major-plan approval through the real workflow, chat-command, and hook handlers."""
 from hashlib import sha256
+import importlib.util
 import json
 from pathlib import Path
 import tempfile
@@ -7,12 +8,16 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from engine.host import flag_attachments
-from engine.integration import command_handler, workflow_tool
 from engine.review_judge import Binding
 from engine.state import State
 
+_HERMES_INSTALLED = importlib.util.find_spec("agent") is not None
+if _HERMES_INSTALLED:
+    from engine.host import flag_attachments
+    from engine.integration import command_handler, workflow_tool
 
+
+@unittest.skipUnless(_HERMES_INSTALLED, "requires the installed Hermes host package")
 class MajorPlanTests(unittest.TestCase):
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())

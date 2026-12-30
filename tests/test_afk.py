@@ -1,14 +1,19 @@
 """Away mode uses trusted chat ownership and never grants approval."""
+import importlib.util
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from engine.integration import command_handler, session_tool_guard, workflow_tool
 from engine.state import State
 
+_HERMES_INSTALLED = importlib.util.find_spec("agent") is not None
+if _HERMES_INSTALLED:
+    from engine.integration import command_handler, session_tool_guard, workflow_tool
 
+
+@unittest.skipUnless(_HERMES_INSTALLED, "requires the installed Hermes host package")
 class AwayModeTests(unittest.TestCase):
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())

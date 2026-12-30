@@ -735,7 +735,10 @@ class UpgradeRecoveryTests(unittest.TestCase):
                         sql.assert_not_called()
                         self.assertEqual({self.path.parent, sidecar}, set(self.directory.iterdir()))
                         if dangling:
-                            self.assertEqual(missing, sidecar.readlink())
+                            link_target = sidecar.readlink()
+                            if os.name == "nt" and str(link_target).startswith("\\\\?\\"):
+                                link_target = Path(str(link_target)[4:])
+                            self.assertEqual(missing.resolve(strict=False), link_target.resolve(strict=False))
                             self.assertFalse(missing.exists())
                         else:
                             self.assertEqual(b"placeholder", sidecar.read_bytes())

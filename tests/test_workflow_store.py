@@ -1,3 +1,4 @@
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -5,6 +6,8 @@ from unittest.mock import patch
 
 from engine.state import Conflict, Refused, State
 from engine.workflow_store import WorkflowStore
+
+_HERMES_INSTALLED = importlib.util.find_spec("agent") is not None
 
 
 class WorkflowStoreTests(unittest.TestCase):
@@ -29,6 +32,7 @@ class WorkflowStoreTests(unittest.TestCase):
                 self.repo.agent_step("session-one", self.record["id"], 1, action)
         self.assertEqual(1, self.repo.get(self.record["id"])["version"])
 
+    @unittest.skipUnless(_HERMES_INSTALLED, "requires the installed Hermes host package")
     def test_session_can_complete_without_operator_or_invented_checks(self):
         import json
         from engine.integration import workflow_tool

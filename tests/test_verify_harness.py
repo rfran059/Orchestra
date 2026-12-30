@@ -428,8 +428,11 @@ class VerifyHarnessTests(unittest.TestCase):
                     patch("scripts.verify.run_check", side_effect=inspect) as run, \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(0, main(["--host-source", str(source)]))
-            self.assertEqual(["host-tests", "host-registration", "host-registration-ipc"],
-                             [call.args[0] for call in run.call_args_list])
+            self.assertEqual([
+                "host-tests", "host-hermes-dependency-afk", "host-hermes-dependency-major-plan",
+                "host-hermes-dependency-guard-policy", "host-hermes-dependency-workflow-judge-store",
+                "host-hermes-dependency-workflow-store", "host-registration", "host-registration-ipc",
+            ], [call.args[0] for call in run.call_args_list])
             self.assertEqual(("--isolation", "host"), run.call_args.args[1][-2:])
             self.assertTrue(all(home == homes[0] for home in homes))
             self.assertFalse(homes[0].exists())

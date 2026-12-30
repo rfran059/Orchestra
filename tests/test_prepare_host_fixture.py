@@ -20,7 +20,7 @@ def overlay(before, after, name="marker.txt"):
 
 class PrepareHostFixtureTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.repo = self.root / "Hermes repo"
         self.repo.mkdir()
         self.git("init", "--quiet", "--template=")

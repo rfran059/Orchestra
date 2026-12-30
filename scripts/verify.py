@@ -32,8 +32,20 @@ API_CHECKS = (
     ("dashboard-projects-api", (*UNITTEST, "-p", "test_projects_api.py", "--require-all")),
 )
 REGISTRATION = (*PYTHON, "scripts/host_registration_smoke.py")
+HOST_HERMES_DEPENDENCY_TESTS = (
+    ("afk", "test_afk.py"),
+    ("major-plan", "test_major_plan.py"),
+    ("guard-policy", "test_provider_guard_policy.py"),
+    ("workflow-judge-store", "test_workflow_judge_store.py"),
+    ("workflow-store", "test_workflow_store.py"),
+)
+HOST_HERMES_DEPENDENCY_CHECKS = tuple(
+    (f"host-hermes-dependency-{label}", (*UNITTEST, "-p", pattern, "--require-all", "-v"))
+    for label, pattern in HOST_HERMES_DEPENDENCY_TESTS
+)
 HOST_CHECKS = (
     ("host-tests", (*UNITTEST, "-p", "test_host_smoke.py", "-v")),
+    *HOST_HERMES_DEPENDENCY_CHECKS,
     ("host-registration", REGISTRATION),
     ("host-registration-ipc", (*REGISTRATION, "--isolation", "host")),
 )

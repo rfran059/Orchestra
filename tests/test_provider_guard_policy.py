@@ -1,6 +1,7 @@
 """Provider guard settings are revisioned policy; observed health is not."""
 from contextlib import closing
 from dataclasses import replace
+import importlib.util
 import json
 from pathlib import Path
 import sqlite3
@@ -13,8 +14,11 @@ from unittest.mock import patch
 from engine.policy import PolicyError, parse_policy
 from engine.state import Brief, Conflict, Refused, State
 
+_HERMES_INSTALLED = importlib.util.find_spec("agent") is not None
+
 
 class ProviderGuardPolicyTests(unittest.TestCase):
+    @unittest.skipUnless(_HERMES_INSTALLED, "requires the installed Hermes host package")
     def test_legacy_worker_counting_host_does_not_advertise_model_capacity(self):
         from engine import host
 
@@ -27,6 +31,7 @@ class ProviderGuardPolicyTests(unittest.TestCase):
             worker_counting_host.PROVIDER_GUARD_DISTINCT_MODELS_V1 = True
             self.assertTrue(host.provider_guard_supported())
 
+    @unittest.skipUnless(_HERMES_INSTALLED, "requires the installed Hermes host package")
     def test_residency_classification_is_host_proof_not_selector(self):
         from engine.host import DelegationRouteError, OrchestraProvider
 
