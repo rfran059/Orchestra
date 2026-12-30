@@ -11,11 +11,13 @@ drives the same ``request.state.hosted_http_authenticated`` contract directly.
 import importlib.util
 import json
 from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
 from types import ModuleType, SimpleNamespace
+from threading import Thread
 import unittest
 from unittest.mock import patch
 
@@ -484,7 +486,7 @@ class PolicyReadbackTests(unittest.TestCase):
             calls.append(binding.model)
             self.assertTrue(messages[1]["content"].endswith(content))
             return '{"decision":"pass","reason":"The artifact matches"}'
-        with patch.object(self.api, "_judge_adapter", return_value=SimpleNamespace(invoke=invoke, main_binding=lambda: None), create=True):
+        with patch.object(self.api, "_judge_adapter", return_value=SimpleNamespace(invoke=invoke, main_binding=lambda _owner: None), create=True):
             self.assertEqual(401, self.client.post(url, json=body).status_code)
             self.assertEqual(403, self.client.post(url, headers={"x-test-admitted": "1"}, json=body).status_code)
             self.assertEqual(422, self.client.post(url, headers=headers, json={**body, "confirm": 1}).status_code)
@@ -1038,7 +1040,7 @@ class PolicyReadbackTests(unittest.TestCase):
         headers = {"x-test-admitted": "1"}
         provider, model = "custom:isolated", "fixture-model"
 
-        def metadata(provider_id, model_id):
+        def metadata(provider_id, model_id, **_):
             base = {"provider": provider_id, "model": model_id, "context_tokens": None,
                     "vision": None, "reasoning": None, "reasoning_efforts": None}
             if (provider_id, model_id) == (provider, model):
@@ -1089,6 +1091,67 @@ class PolicyReadbackTests(unittest.TestCase):
             self.assertIsNone(context("custom:isolated", "another-model"))
             self.assertIsNone(context("custom:unknown", "fixture-model"))
             self.assertEqual(128000, context("known", "catalog-model"))
+
+    def test_overview_recovers_local_model_metadata_after_service_starts_without_saving_policy(self):
+        class Catalog(BaseHTTPRequestHandler):
+            online = False
+            requests = []
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                self.requests.append((self.path, self.headers.get("Authorization")))
+                self.send_response(200 if self.online else 503)
+                self.end_headers()
+                if self.online:
+                    self.wfile.write(b'{"data":[{"id":"fixture-model","context_length":262144,'
+                                     b'"reasoning":{"supported_efforts":["xhigh","high","low","none","future"],'
+                                     b'"default_effort":"high"}},'
+                                     b'{"id":"another-model-v2","context_length":131072,'
+                                     b'"reasoning":{"supported_efforts":["max","high","low"]}}]}')
+
+        headers = {"x-test-admitted": "1"}
+        aliases = self.policy["aliases"]
+        revision, _ = self.state.save_policy(self.revision, {**self.policy, "aliases": {
+            **aliases, "another": {**aliases["worker"], "model": "another-model"},
+        }})
+        host_config = ModuleType("hermes_cli.config")
+        with ThreadingHTTPServer(("127.0.0.1", 0), Catalog) as server:
+            thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread.start()
+            host_config.load_config = lambda: {"providers": {"isolated": {
+                "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+            }}}
+            try:
+                with patch.dict(sys.modules, {"hermes_cli.config": host_config}):
+                    before = self.client.get("/policy", headers=headers).json()
+                    self.assertEqual(revision, before["revision"])
+
+                    def metadata():
+                        response = self.client.get("/overview", headers=headers)
+                        self.assertEqual(200, response.status_code, response.text)
+                        return {row["model"]: (row["context_tokens"], row["reasoning_efforts"])
+                                for row in response.json()["model_catalog"]}
+
+                    self.assertEqual({"fixture-model": (None, None), "another-model": (None, None)}, metadata())
+                    Catalog.online = True
+                    self.assertEqual({"fixture-model": (262144, ["xhigh", "high", "low", "none"]),
+                                      "another-model": (None, None)}, metadata())
+                    self.assertEqual([("/v1/models", None)] * 2, Catalog.requests)
+                    isolated = host_config.load_config()
+                    isolated["providers"]["isolated"]["models"] = {"fixture-model": {
+                        "context_length": 131072, "reasoning_efforts": ["medium"],
+                    }}
+                    host_config.load_config = lambda: isolated
+                    direct = self.client.get("/model-catalog", params={"provider": "custom:isolated",
+                        "model": "fixture-model"}, headers=headers).json()
+                    self.assertEqual((131072, True, ["xhigh", "high", "low", "none"]),
+                                     (direct["context_tokens"], direct["reasoning"], direct["reasoning_efforts"]))
+                    self.assertEqual(before, self.client.get("/policy", headers=headers).json())
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
 
     def test_disabled_alias_lab_reads_declared_model_effort_without_a_routable_endpoint(self):
         host_config = ModuleType("hermes_cli.config")

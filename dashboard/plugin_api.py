@@ -1,7 +1,9 @@
 """Authenticated Hermes REST surface for live policy and bounded activity."""
 
+from contextlib import closing
 from functools import partial
 import hashlib
+from http.client import HTTPConnection, HTTPException as HTTPClientError, HTTPSConnection
 from importlib import import_module
 from importlib.abc import MetaPathFinder
 from importlib.machinery import SourceFileLoader
@@ -12,6 +14,8 @@ from pathlib import Path
 import re
 import sys
 import threading
+from time import monotonic
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -249,6 +253,87 @@ def _configured_context_window(config, provider, model, settings):
     return _context_window(settings.get("context_length"))
 
 
+def _loopback_models_route(config, provider):
+    """Get an exact configured loopback models URL, never one supplied by the caller."""
+    if not isinstance(config, dict) or not provider.startswith("custom:"):
+        return None
+    providers = config.get("providers")
+    if not isinstance(providers, dict):
+        return None
+    # Only unambiguous keyed declarations are eligible for a live read.
+    matches = [providers[key] for key in (provider, provider.removeprefix("custom:")) if key in providers]
+    if len(matches) != 1 or not isinstance(matches[0], dict) or matches[0].get("enabled", True) is not True:
+        return None
+    entry = matches[0]
+    endpoint = entry.get("base_url") or entry.get("url") or entry.get("api")
+    if not isinstance(endpoint, str) or any(ch in "?#\\" or ord(ch) <= 32 or ord(ch) == 127 for ch in endpoint):
+        return None
+    try:
+        url = urlsplit(endpoint)
+        if (url.scheme in ("http", "https") and url.hostname in ("127.0.0.1", "localhost", "::1")
+                and url.username is None and url.port != 0):
+            return url.scheme, url.hostname, url.port, url.path.rstrip("/") + "/models"
+    except ValueError:
+        pass
+    return None
+
+
+class _LocalCatalogRead:
+    """Read at most once per local endpoint per panel load, including failures."""
+
+    def __init__(self):
+        self.deadline = monotonic() + 1.25
+        self.endpoints = {}
+
+    def model(self, config, provider, model):
+        route = _loopback_models_route(config, provider)
+        if route is None:
+            return {}
+        if route not in self.endpoints:
+            self.endpoints[route] = self._read(route)
+        return self.endpoints[route].get(model, {})
+
+    def _read(self, route):
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            return {}
+        scheme, host, port, path = route
+        connect = HTTPSConnection if scheme == "https" else HTTPConnection
+        try:
+            limit = 512 * 1024
+            with closing(connect(host, port, timeout=min(remaining, 0.5))) as client:
+                # No credential, proxy or redirect; this only reads a models list.
+                client.request("GET", path, headers={"Accept": "application/json"})
+                with client.getresponse() as response:
+                    raw = response.read(limit + 1) if response.status == 200 else b""
+            if not raw or len(raw) > limit:
+                return {}
+            rows = json.loads(raw)["data"]
+            models, seen = {}, set()
+            for row in rows:
+                model = row.get("id") if isinstance(row, dict) else None
+                if not isinstance(model, str):
+                    continue
+                if model in seen:
+                    models.pop(model, None)
+                else:
+                    models[model] = row
+                seen.add(model)
+            return models
+        except (OSError, HTTPClientError, KeyError, TypeError, ValueError, RecursionError):
+            return {}
+
+
+def _local_reasoning_efforts(model):
+    reasoning = model.get("reasoning")
+    advertised = reasoning.get("supported_efforts") if isinstance(reasoning, dict) else None
+    if not isinstance(advertised, list):
+        return None
+    # Preserve the server's order and exact supported values; never synthesize a tier.
+    known = list(dict.fromkeys(level for level in advertised if isinstance(level, str) and level in _MODEL_EFFORTS))
+    return known if known or not advertised else None
+
+
 def _profile_metadata(provider, model, config):
     """Read exact model metadata from the host's registered provider, not an effort ladder."""
     from providers import get_provider_profile
@@ -277,8 +362,8 @@ def _profile_metadata(provider, model, config):
     return caps if isinstance(caps, dict) else {}, levels
 
 
-def _model_metadata(provider, model):
-    """Best-effort Hermes model facts for the alias table; never a provider call."""
+def _model_metadata(provider, model, *, local_catalog=None):
+    """Best-effort model facts; live local reads are only enabled on panel reads."""
     result = {"provider": provider, "model": model, "context_tokens": None, "vision": None,
               "reasoning": None, "reasoning_efforts": None}
     if not isinstance(provider, str) or not isinstance(model, str) or not provider or not model:
@@ -298,6 +383,9 @@ def _model_metadata(provider, model):
         pass
     if result["context_tokens"] is None:
         result["context_tokens"] = _context_window(declared.get("context_window"))
+    local = local_catalog.model(config, provider, model) if local_catalog is not None else {}
+    if result["context_tokens"] is None:
+        result["context_tokens"] = _context_window(local.get("context_length"))
     caps = None
     try:
         from agent import models_dev
@@ -314,6 +402,10 @@ def _model_metadata(provider, model):
         value = declared.get(field, getattr(caps, field, None))
         if isinstance(value, bool):
             result[key] = value
+    local_levels = _local_reasoning_efforts(local)
+    if local_levels is not None:
+        result["reasoning"] = any(level != "none" for level in local_levels)
+        levels = local_levels
     if levels is None and provider != "custom":
         try:
             from agent.reasoning_effort import declared_reasoning_efforts
@@ -341,6 +433,7 @@ def _model_catalog_for_policy(policy):
         return []
     entries = []
     seen = set()
+    local_catalog = _LocalCatalogRead()
     for alias in policy["aliases"].values():
         if not isinstance(alias, dict):
             continue
@@ -349,7 +442,7 @@ def _model_catalog_for_policy(policy):
         if key in seen or not isinstance(provider, str) or not isinstance(model, str):
             continue
         seen.add(key)
-        entries.append(_model_metadata(provider, model))
+        entries.append(_model_metadata(provider, model, local_catalog=local_catalog))
     return entries
 
 
@@ -397,7 +490,7 @@ def model_catalog(provider: str = "", model: str = ""):
         return _error(503, "Orchestra state is unavailable.")
     if not policy_module.valid_identifier(provider, policy_module.PROVIDER) or not policy_module.valid_identifier(model, policy_module.MODEL):
         return _error(422, "Supply a valid provider and model ID.")
-    return _ok({"ok": True, **_model_metadata(provider, model)})
+    return _ok({"ok": True, **_model_metadata(provider, model, local_catalog=_LocalCatalogRead())})
 
 
 def _delegation_readback(host):
