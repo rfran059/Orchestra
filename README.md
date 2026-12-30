@@ -4,6 +4,8 @@
 
 [![Orchestra architecture: independent chat controls, model routing, and workflow evidence](docs/architecture.svg)](docs/architecture.svg)
 
+[Full system map](docs/orchestra-system-map.md) · [Editable Excalidraw download](docs/orchestra-system-map.excalidraw.zip)
+
 ## Start in the right mode
 
 These are chat settings, not plugin installation or backend activation settings. On a compatible Hermes profile with Orchestra selected as the delegation backend, a fresh chat starts in **routing-only** mode.
