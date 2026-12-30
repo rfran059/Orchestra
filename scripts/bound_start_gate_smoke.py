@@ -229,12 +229,15 @@ def main():
             self.assertEqual(1, self.used())
 
         def test_ineligible_binding_never_uses_ordinary_admission(self):
+            from agent import delegation_registry
             from agent.subagents import routes
             from hermes_cli.runtime_provider import frozen_runtime_config
 
             backend = OrchestraProvider(self.store)
+            previous = delegation_registry.snapshot_registration(backend.name)
+            delegation_registry.register_provider(backend)
+            self.addCleanup(delegation_registry.restore_registration, backend.name, backend, previous)
             with (frozen_runtime_config(self.runtime_config(extra_headers={"fixture": "header"})),
-                  patch.object(routes, "_active_provider", return_value=backend),
                   patch.object(backend, "route_task_with_named_provider_lookup",
                                wraps=backend.route_task_with_named_provider_lookup) as legacy):
                 selected, error = routes.resolve_task_routes([{"goal": "fixture"}], self.bound_config(), self.parent)
@@ -282,16 +285,19 @@ def main():
             transcript.assert_not_called()
 
         def test_unmatched_or_malformed_grant_cannot_start_normal_delegation(self):
-            from agent.subagents import config, routes, spawn
+            from agent import delegation_registry
+            from agent.subagents import config, spawn
             from hermes_cli.runtime_provider import frozen_runtime_config
             from run_agent import AIAgent
 
             backend = OrchestraProvider(self.store)
+            previous = delegation_registry.snapshot_registration(backend.name)
+            delegation_registry.register_provider(backend)
+            self.addCleanup(delegation_registry.restore_registration, backend.name, backend, previous)
             changes = ({"newly_recorded": 1}, {"newly_recorded": False}, {"at": True},
                        {"attempt_id": "0" * 32}, {"unexpected": True})
             with (frozen_runtime_config(self.runtime_config()),
                   patch.object(config, "_load_config", return_value=self.bound_config()),
-                  patch.object(routes, "_active_provider", return_value=backend),
                   patch.object(AIAgent, "run_conversation") as conversation):
                 for change in changes:
                     with self.subTest(change=change):
