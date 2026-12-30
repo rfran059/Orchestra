@@ -1,6 +1,6 @@
 """Bounded, model-independent routing for the Orchestra Workflow Judge."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 import json
 from time import monotonic
@@ -36,12 +36,16 @@ class Binding:
     provider: str
     model: str
     reasoning_effort: str | None
+    expected_base_url: str | None = field(default=None, repr=False, compare=False)
+    api_mode: str = "chat_completions"
 
     def valid(self):
         return (valid_identifier(self.provider, PROVIDER) and valid_identifier(self.model, MODEL)
                 and self.provider.lower() not in {"auto", "inherit", "default"}
                 and self.model.lower() not in {"auto", "inherit", "default"}
-                and self.reasoning_effort in (*EFFORTS, None))
+                and self.reasoning_effort in (*EFFORTS, None)
+                and (self.api_mode == "chat_completions" or
+                     (self.api_mode == "codex_responses" and self.expected_base_url is not None)))
 
 
 def mode(policy, workflow):

@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from engine.review_judge import Binding, JudgeNotVerified
+from engine.review_judge import Binding, JudgeNotVerified, JudgeUnavailable
 from engine.state import Conflict, Refused, State
 from engine.workflow import catalog
 from engine.workflow_store import WorkflowStore
@@ -37,7 +37,7 @@ class WorkflowJudgeStoreTests(unittest.TestCase):
 
     def judge(self, invoke, *, version=None, content=None):
         return self.store.run_judge(self.id, self.version if version is None else version, self.digest,
-                                    self.content if content is None else content, invoke=invoke, main=lambda: None)
+                                    self.content if content is None else content, invoke=invoke, main=lambda _owner: None)
 
     def test_required_review_blocks_manual_bypass_and_only_owner_approval_makes_ready(self):
         allowed = self.store.operator_detail(self.id)["run"]["allowed_actions"]
@@ -72,6 +72,23 @@ class WorkflowJudgeStoreTests(unittest.TestCase):
             self.judge(never, version=self.version - 1)
         with self.assertRaises(Refused):
             self.judge(never, content="different artifact")
+
+    def test_dashboard_fallback_resolves_the_stored_workflow_owner(self):
+        selected = Binding("custom:fixture", "owner-session-model", None)
+
+        def main(owner):
+            self.assertEqual("session-one", owner)
+            return selected
+
+        def invoke(binding, messages, timeout):
+            if binding.model == "demo-judge:free":
+                raise JudgeUnavailable()
+            self.assertEqual(selected, binding)
+            return '{"decision":"pass","reason":"Reviewed by the session model"}'
+
+        reviewed = self.store.run_judge(self.id, self.version, self.digest, self.content, invoke=invoke, main=main)
+        judge = reviewed["evidence"]["judge_verdict"]["judge"]
+        self.assertEqual(("main", "owner-session-model"), (judge["source"], judge["model"]))
 
     def test_required_judge_pass_allows_completion_without_authorization(self):
         with self.assertRaisesRegex(Refused, "requires a passing Orchestra Workflow Judge"):

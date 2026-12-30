@@ -3,6 +3,7 @@
 import asyncio
 import json
 from time import monotonic
+from urllib.parse import urlsplit
 
 from .review_judge import Binding, JudgeNotVerified, JudgeUnavailable
 
@@ -29,37 +30,64 @@ def _resolve_reasoning_config(config, model):
     return resolve_reasoning_config(config, model)
 
 
-def _binding_effort(config, model):
+def _binding_effort(resolved):
     """Translate a resolved Hermes reasoning config into the binding's wire level."""
-    resolved = _resolve_reasoning_config(config, model)
     if resolved is None:
         return None
     if type(resolved) is not dict or type(resolved.get("enabled")) is not bool:
-        raise ValueError("Unsupported profile reasoning configuration.")
+        raise ValueError("Unsupported session reasoning configuration.")
     if resolved["enabled"] is False:
         return "none"
     effort = resolved.get("effort")
     if type(effort) is not str or not effort:
-        raise ValueError("Unsupported profile reasoning configuration.")
+        raise ValueError("Unsupported session reasoning configuration.")
     return effort
 
 
-def main_binding():
-    """Resolve the active profile's explicit main model, never a goal/auxiliary slot."""
+def _session_model_config(session_id):
+    from hermes_constants import get_hermes_home
+    from persistence.core.errors import PersistenceError
+    from persistence_assembly import open_persistence_reader
+
     try:
-        config = _config()
-        model = config.get("model", {})
-        provider = model.get("provider")
-        if type(provider) is not str or provider.lower() in {"auto", "default", "inherit"}:
+        with open_persistence_reader(get_hermes_home(), patience_s=0.25, record_init_error=False) as store:
+            row = store.sessions.get(session_id)
+            return row.model_config if row is not None else None
+    except PersistenceError:
+        return None
+
+
+def main_binding(session_id=None):
+    """Resolve the session's persisted main route, never the profile's model slot."""
+    if type(session_id) is not str or not session_id:
+        return None
+    try:
+        session = _session_model_config(session_id)
+        if not isinstance(session, dict):
             return None
-        if not provider.startswith("custom:"):
+        # Hermes resume prioritizes gateway_runtime's primary route over the top-level snapshot.
+        route = session.get("gateway_runtime") or session
+        if not isinstance(route, dict) or route.get("api_mode") not in ("chat_completions", "codex_responses"):
+            return None
+        api_mode = route["api_mode"]
+        provider, model, base_url = (route.get(key) for key in ("provider", "model", "base_url"))
+        if (type(provider) is not str or provider.lower() in {"custom", "auto", "default", "inherit"}
+                or type(base_url) is not str or not base_url or base_url != base_url.strip()):
+            return None
+        config = _config()
+        if api_mode == "chat_completions" and not provider.startswith("custom:"):
             from hermes_cli.runtime_provider_custom import canonical_named_provider_selector
 
-            provider = canonical_named_provider_selector(provider, config)
-        model_name = model.get("default")
-        binding = Binding(provider, model_name, _binding_effort(config, model_name))
+            provider = canonical_named_provider_selector(provider, config) or provider
+        resolved = route.get("reasoning_config")
+        if resolved is None and (route is session or session.get("model") == model):
+            resolved = session.get("reasoning_config")
+        if resolved is None:
+            resolved = _resolve_reasoning_config(config, model)
+        binding = Binding(provider, model, _binding_effort(resolved), expected_base_url=base_url.rstrip("/"),
+                          api_mode=api_mode)
         return binding if binding.valid() else None
-    except (AttributeError, ImportError, OSError, ValueError):
+    except (AttributeError, ImportError, OSError, TypeError, ValueError):
         return None
 
 
@@ -156,22 +184,117 @@ def _content(raw):
     raise JudgeNotVerified("Workflow Judge not verified: the provider returned no complete judge report.")
 
 
+def _responses_content(raw):
+    try:
+        if raw.lstrip().startswith(b"{"):
+            response = json.loads(raw)
+        else:
+            response = None
+            frames = raw.replace(b"\r\n", b"\n").split(b"\n\n")
+            for frame in frames:
+                data = b"\n".join(line[5:].lstrip(b" ") for line in frame.split(b"\n") if line.startswith(b"data:"))
+                if not data or data == b"[DONE]":
+                    continue
+                event = json.loads(data)
+                kind = event["type"]
+                if kind in ("error", "response.failed", "response.incomplete", "response.cancelled"):
+                    raise ValueError("Unsuccessful Responses stream")
+                if kind == "response.completed":
+                    if response is not None:
+                        raise ValueError("Ambiguous Responses stream")
+                    response = event["response"]
+        if response["status"] == "completed":
+            outputs = [item for item in response["output"] if item["type"] != "reasoning"]
+            message, = outputs
+            part, = message["content"]
+            if (message["type"] == "message" and message["role"] == "assistant" and
+                    message["status"] == "completed" and part["type"] == "output_text" and type(part["text"]) is str):
+                return part["text"]
+    except (KeyError, TypeError, ValueError, RecursionError):
+        pass
+    raise JudgeNotVerified("Workflow Judge not verified: the provider returned no complete judge report.")
+
+
+def _resolve_session_api_key(config, provider):
+    """Resolve only this provider's API key and endpoint, never a model runtime fallback."""
+    from hermes_cli.auth import AuthError, has_usable_secret, is_known_auth_provider, resolve_api_key_provider_credentials
+    from hermes_cli.config_providers import find_provider_entry, is_provider_enabled
+
+    stored, entry = find_provider_entry(config.get("providers"), provider)
+    if entry is not None:
+        if stored != provider or not is_provider_enabled(entry):
+            raise JudgeUnavailable()
+        if any(entry.get(key) for key in ("key_cmd", "extra_body", "extra_headers", "request_overrides")):
+            raise JudgeUnavailable()
+    if not is_known_auth_provider(provider) and entry is None:
+        raise JudgeUnavailable()
+    try:
+        result = resolve_api_key_provider_credentials(provider)
+    except AuthError:
+        raise JudgeUnavailable() from None
+    key, base_url, source = (result.get(field) for field in ("api_key", "base_url", "source"))
+    if (result.get("provider") != provider or not has_usable_secret(key) or key == "no-key-required" or
+            type(base_url) is not str or type(source) is not str or source.startswith("credential_pool:")):
+        raise JudgeUnavailable()
+    return base_url, key
+
+
+def _session_api_key_destination(config, binding):
+    """Pin the credential's URL to the saved session; refuse unsafe or changed destinations."""
+    url = binding.expected_base_url
+    if type(url) is not str or not url or any(ch in "?#\\" or ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+        raise JudgeUnavailable()
+    parsed = urlsplit(url)
+    loopback = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    if (not parsed.hostname or parsed.username is not None or parsed.port == 0 or
+            (parsed.scheme != "https" and not (parsed.scheme == "http" and loopback))):
+        raise JudgeUnavailable()
+    actual_url, key = _resolve_session_api_key(config, binding.provider)
+    if actual_url.rstrip("/") != url:
+        raise JudgeUnavailable()
+    return url, key
+
+
+def _responses_payload(binding, messages):
+    if (len(messages) != 2 or any(type(message) is not dict or message.keys() != {"role", "content"} or
+                                  type(message["content"]) is not str for message in messages) or
+            [message["role"] for message in messages] != ["system", "user"]):
+        raise JudgeNotVerified("Workflow Judge not verified: unsupported Responses judge input.")
+    rubric, artifact = messages
+    payload = {"model": binding.model, "instructions": rubric["content"], "input": [artifact],
+               "store": False, "stream": True, "max_output_tokens": _MAX_OUTPUT_TOKENS}
+    if binding.reasoning_effort is not None:
+        payload["reasoning"] = {"effort": binding.reasoning_effort}
+    return payload
+
+
 def invoke(binding, messages, timeout):
     """Send one request to the exact endpoint; never inherit provider or tool fallbacks."""
     if type(binding) is not Binding or not binding.valid() or timeout <= 0:
         raise JudgeUnavailable()
     deadline = monotonic() + timeout
     try:
-        destination = _bind_named(_config(), binding.provider, binding.model)
-    except (ImportError, OSError, ValueError):
+        config = _config()
+        if binding.expected_base_url is not None and not binding.provider.startswith("custom:"):
+            base_url, key = _session_api_key_destination(config, binding)
+        else:
+            destination = _bind_named(config, binding.provider, binding.model)
+            if destination.attestation != (binding.provider, binding.model, binding.api_mode):
+                raise JudgeUnavailable()
+            base_url, key = destination.base_url.rstrip("/"), destination.api_key
+            if binding.expected_base_url is not None and base_url != binding.expected_base_url:
+                raise JudgeUnavailable()
+    except (ImportError, OSError, TypeError, ValueError):
         raise JudgeUnavailable() from None
-    if destination.attestation != (binding.provider, binding.model, "chat_completions"):
-        raise JudgeUnavailable()
-    payload = {"model": binding.model, "messages": messages, "max_tokens": _MAX_OUTPUT_TOKENS, "stream": False}
-    if binding.reasoning_effort is not None:
-        payload["reasoning_effort"] = binding.reasoning_effort
+    responses = binding.api_mode == "codex_responses"
+    if responses:
+        payload = _responses_payload(binding, messages)
+    else:
+        payload = {"model": binding.model, "messages": messages, "max_tokens": _MAX_OUTPUT_TOKENS, "stream": False}
+        if binding.reasoning_effort is not None:
+            payload["reasoning_effort"] = binding.reasoning_effort
     remaining = deadline - monotonic()
     if remaining <= 0:
         raise JudgeUnavailable()
-    data = _send(destination.base_url.rstrip("/") + "/chat/completions", destination.api_key, payload, remaining)
-    return _content(data)
+    data = _send(base_url + ("/responses" if responses else "/chat/completions"), key, payload, remaining)
+    return _responses_content(data) if responses else _content(data)

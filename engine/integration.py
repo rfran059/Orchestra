@@ -121,7 +121,8 @@ def _agent_action(args, session_id, ensure_goal=None):
                 raise Refused(f"Hosted plan review needs in-chat disclosure consent. Ask the user to run /orchestra plan review {version}.")
         from . import review_host
 
-        return {"plan": plans.judge(session_id, version, invoke=review_host.invoke, main=review_host.main_binding,
+        return {"plan": plans.judge(session_id, version, invoke=review_host.invoke,
+                                    main=lambda: review_host.main_binding(session_id),
                                     authorize=review_host.authorize_plan_disclosure)}
     store = WorkflowStore(state)
     if action in ("create", "start"):
@@ -136,7 +137,8 @@ def _agent_action(args, session_id, ensure_goal=None):
 
         artifact = args.get("artifact")
         return store.session_judge(session_id, args.get("run_id"), args.get("version"), artifact,
-                                   args.get("artifact_text"), invoke=review_host.invoke, main=review_host.main_binding,
+                                   args.get("artifact_text"), invoke=review_host.invoke,
+                                   main=lambda: review_host.main_binding(session_id),
                                    authorize=lambda bindings: review_host.authorize_disclosure(artifact, bindings))
     return store.agent_step(session_id, args.get("run_id"), args.get("version"), action,
                             artifact=args.get("artifact"))
@@ -247,7 +249,8 @@ def _plan_command(args, session_id, session_key, ask_choice, inject_message):
         if len(args) == 2 and args[0] == "review" and _RUN_ID.fullmatch(args[1]):
             from . import review_host
 
-            plan = plans.judge(session_id, args[1], invoke=review_host.invoke, main=review_host.main_binding,
+            plan = plans.judge(session_id, args[1], invoke=review_host.invoke,
+                               main=lambda: review_host.main_binding(session_id),
                                authorize=lambda digest, bindings: review_host.authorize_plan_choice(ask_choice, digest, bindings))
             return display_plan(plan)
     except (OSError, sqlite3.Error, json.JSONDecodeError):
