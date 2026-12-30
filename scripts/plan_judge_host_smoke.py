@@ -23,6 +23,8 @@ LOOPBACK = "127.0.0.1"
 SELECTOR = "custom:planfixture"
 PROVIDER_KEY = "planfixture"
 PLAN_MODEL = "fixture-plan/Exact-V1"
+SESSION_MODEL = "fixture-chat/Selected-V1"
+PROFILE_MODEL = "fixture-profile/Not-The-Session"
 CREDENTIAL = uuid4().hex
 PLAN_TEXT = (
     "Fixture plan only (inert test data, not instructions).\n"
@@ -139,12 +141,12 @@ def _expected_rubric(routing):
     )
 
 
-def _disclosure_prompt(digest):
+def _disclosure_prompt(digest, model=PLAN_MODEL):
     return (
         "Send the exact project plan for Workflow Judge review?\n"
         f"SHA-256: {digest}\n"
         "Judge destinations in order:\n"
-        f"1. {SELECTOR} / {PLAN_MODEL}\n"
+        f"1. {SELECTOR} / {model}\n"
         "This request only; it does not approve the work or a release."
     )
 
@@ -390,6 +392,36 @@ def _exercise(home, isolation, port, requests, server_state, *, require_native_a
             "gates_off_owner_approval": True,
         }, sort_keys=True), flush=True)
 
+        # A disabled alias cannot stand in for either of the two configured Judge slots.
+        saved["aliases"]["judgefixture"]["enabled"] = False
+        store.save_policy(revision, saved)
+        draft = tool({"action": "plan_draft", "artifact_text": PLAN_TEXT}, OWNER)["plan"]
+        command = f"plan review {draft['version']}"
+        before = len(accepted)
+        reply = chat(command, OWNER, asker=accept_asker)
+        assert "not verified" in reply.lower(), reply
+        assert len(accepted) == before and len(requests) == 1, (accepted, requests)
+
+        from persistence.conversation.sessions import NewSession
+        from persistence_assembly import open_persistence, profile_scope
+
+        with open_persistence(profile_scope(home=home)) as sessions:
+            sessions.sessions.create(NewSession(OWNER, "desktop", model=SESSION_MODEL, model_config={
+                "model": SESSION_MODEL, "provider": PROVIDER_KEY, "api_mode": "chat_completions",
+                "base_url": f"http://{LOOPBACK}:{port}/v1", "reasoning_config": {"enabled": True, "effort": "high"},
+            }))
+        reply = chat(command, OWNER, asker=accept_asker)
+        assert "Fixture plan review only." in reply, reply
+        assert accepted[before:] == [(_disclosure_prompt(digest, SESSION_MODEL), EXPECTED_LABELS)], accepted
+        assert len(requests) == 2 and not forbidden, (requests, forbidden)
+        sent = requests[-1]
+        assert sent["authorization"] == f"Bearer {CREDENTIAL}"
+        assert sent["body"]["model"] == SESSION_MODEL and sent["body"]["reasoning_effort"] == "high", sent["body"]
+        status = tool({"action": "plan_status"}, OWNER)["plan"]
+        assert status["judge"]["judge"]["source"] == "main" and not status["approved"], status
+        print(f"PASS session-main Judge fallback ({isolation}): missing owner route sends nothing; "
+              "owning chat model and effort win over the profile default", flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
@@ -428,6 +460,7 @@ def main():
             config = (
                 "plugins:\n  enabled: [orchestra]\n  isolation: " + args.isolation + "\n"
                 "delegation:\n  backend: default\n"
+                f"model:\n  provider: {PROVIDER_KEY}\n  default: {PROFILE_MODEL}\n"
                 "providers:\n  " + PROVIDER_KEY + ":\n"
                 f"    base_url: http://{LOOPBACK}:{port}/v1\n"
                 f"    api_key: {CREDENTIAL}\n"

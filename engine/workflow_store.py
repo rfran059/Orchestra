@@ -298,10 +298,10 @@ class WorkflowStore:
                 raise Refused("A judge report has already been recorded.")
             if not self._gates_enabled(row["owner"]):
                 raise Refused(_GATES_OFF)
-        return run, policy
+        return run, policy, row["owner"]
 
     def _review_and_record(self, run_id, version, artifact, artifact_text, invoke, main, *, owner=None, authorize=None):
-        run, policy = self._judge_input(run_id, version, artifact, owner)
+        run, policy, workflow_owner = self._judge_input(run_id, version, artifact, owner)
 
         def confirm(bindings):
             self._judge_input(run_id, version, artifact, owner)
@@ -310,7 +310,9 @@ class WorkflowStore:
             self._judge_input(run_id, version, artifact, owner)
             return True
 
-        verdict = review_judge.evaluate(policy, run, artifact_text, invoke=invoke, main=main,
+        # The Dashboard request carries no session ID. Bind to the run's stored owner, not the focused tab.
+        main_for_run = (lambda: main(workflow_owner)) if owner is None else main
+        verdict = review_judge.evaluate(policy, run, artifact_text, invoke=invoke, main=main_for_run,
                                         authorize=confirm if owner is not None else None)
         return self._step(run_id, version, "record_judge_verdict", "host", owner=owner, artifact=artifact, verdict=verdict)
 

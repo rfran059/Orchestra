@@ -49,41 +49,103 @@ class ReviewHostTests(unittest.TestCase):
         self.stub = self.enterContext(patch.object(review_host, "_config", return_value=self.config, create=True))
         self.resolve = self.enterContext(
             patch.object(review_host, "_resolve_reasoning_config", return_value=None, create=True))
+        self.owner = "owning-chat"
+        self.route = {"provider": "custom:cpa-fixture", "model": "session-model",
+                      "api_mode": "chat_completions", "base_url": "http://127.0.0.1:99/v1"}
+        self.session = {**self.route}
+        self.read_session = self.enterContext(patch.object(review_host, "_session_model_config", create=True,
+            side_effect=lambda owner: self.session if owner == self.owner else None))
 
-    def test_main_binding_reads_host_default_not_the_goal_judge(self):
-        self.assertEqual(Binding("custom:cpa-fixture", "demo-contributor:free", None), review_host.main_binding())
-        self.resolve.assert_called_once_with(self.config, "demo-contributor:free")
-        self.config["model"]["provider"] = "auto"
+    def test_main_binding_uses_the_owning_chat_not_the_goal_or_profile_default(self):
+        binding = review_host.main_binding(self.owner)
+        self.assertEqual(("custom:cpa-fixture", "session-model", None),
+                         (binding.provider, binding.model, binding.reasoning_effort))
+        self.assertEqual(self.route["base_url"], binding.expected_base_url)
+        self.resolve.assert_called_once_with(self.config, "session-model")
+        self.assertIsNone(review_host.main_binding("unknown-chat"))
         self.assertIsNone(review_host.main_binding())
 
-    def test_main_binding_preserves_global_effort_from_host_resolver(self):
-        self.config["agent"] = {"reasoning_effort": "high"}
-        self.resolve.return_value = {"enabled": True, "effort": "high"}
-        self.assertEqual(Binding("custom:cpa-fixture", "demo-contributor:free", "high"), review_host.main_binding())
-        self.resolve.assert_called_once_with(self.config, "demo-contributor:free")
+    def test_main_binding_uses_gateway_primary_route_not_a_turn_fallback(self):
+        self.session.update(model="stale-top-level", gateway_runtime={**self.route, "fallback_active": True})
+        self.assertEqual("session-model", review_host.main_binding(self.owner).model)
 
-    def test_main_binding_uses_canonical_model_override_ahead_of_global(self):
-        self.config["agent"] = {"reasoning_effort": "low",
-                                "reasoning_overrides": {"demo-contributor:free": "xhigh"}}
-        self.resolve.return_value = {"enabled": True, "effort": "xhigh"}
-        self.assertEqual(Binding("custom:cpa-fixture", "demo-contributor:free", "xhigh"), review_host.main_binding())
-        self.resolve.assert_called_once_with(self.config, "demo-contributor:free")
+    def test_session_effort_override_wins_over_profile_effort(self):
+        self.session["reasoning_config"] = {"enabled": True, "effort": "xhigh"}
+        self.resolve.return_value = {"enabled": True, "effort": "low"}
+        self.assertEqual("xhigh", review_host.main_binding(self.owner).reasoning_effort)
+        self.resolve.assert_not_called()
 
     def test_main_binding_maps_disabled_reasoning_to_none_effort(self):
-        self.config["agent"] = {"reasoning_effort": "none"}
         self.resolve.return_value = {"enabled": False}
-        self.assertEqual(Binding("custom:cpa-fixture", "demo-contributor:free", "none"), review_host.main_binding())
+        self.assertEqual("none", review_host.main_binding(self.owner).reasoning_effort)
 
     def test_main_binding_fails_closed_for_an_unrepresentable_effort(self):
         for resolved in ({"enabled": True, "effort": "fast"}, {"enabled": True}, {"enabled": "yes", "effort": "high"},
                          "high"):
             with self.subTest(resolved=resolved):
                 self.resolve.return_value = resolved
-                self.assertIsNone(review_host.main_binding())
+                self.assertIsNone(review_host.main_binding(self.owner))
 
     def test_main_binding_fails_closed_when_host_resolver_is_unavailable(self):
         self.resolve.side_effect = ImportError
-        self.assertIsNone(review_host.main_binding())
+        self.assertIsNone(review_host.main_binding(self.owner))
+
+    def test_missing_or_unsupported_session_route_never_substitutes_the_profile(self):
+        for field, value in (("provider", "auto"), ("base_url", None), ("api_mode", "responses"), ("model", None)):
+            with self.subTest(field=field):
+                self.session = {**self.route, field: value}
+                self.assertIsNone(review_host.main_binding(self.owner))
+
+    @unittest.skipUnless(importlib.util.find_spec("httpx") and importlib.util.find_spec("hermes_cli"),
+                         "HTTP/Hermes host unavailable")
+    def test_session_main_judge_uses_declared_responses_route(self):
+        report = '{"decision":"pass","reason":"Bound session"}'
+        event = {"type": "response.completed", "response": {"status": "completed", "output": [
+            {"type": "message", "role": "assistant", "status": "completed",
+             "content": [{"type": "output_text", "text": report}]},
+        ]}}
+        data = ("event: response.completed\ndata: " + json.dumps(event) + "\n\n").encode()
+        with loopback(200, data, [("Content-Type", "text/event-stream")]) as (url, requests):
+            self.session["gateway_runtime"] = {
+                "provider": "responses-fixture", "model": "owner-model", "base_url": url,
+                "api_mode": "codex_responses", "reasoning_config": {"enabled": True, "effort": "medium"},
+            }
+            self.config["providers"] = {"responses-fixture": {
+                "base_url": url, "transport": "codex_responses", "api_key": self.loopback_credential,
+            }}
+            binding = review_host.main_binding(self.owner)
+            self.assertIsNotNone(binding, "The owning chat’s exact Responses route must be eligible")
+            messages = [{"role": "system", "content": "Judge rubric"}, {"role": "user", "content": "Fixture only"}]
+            with patch("hermes_cli.config.load_config", return_value=self.config):
+                self.assertEqual(report, review_host.invoke(binding, messages, 2))
+                self.config["providers"]["responses-fixture"]["base_url"] = "https://changed.invalid/v1"
+                with self.assertRaises(JudgeUnavailable):
+                    review_host.invoke(binding, messages, 2)
+            self.assertEqual(1, len(requests))
+            path, payload = requests[0]
+            self.assertEqual("/v1/responses", path)
+            self.assertEqual("owner-model", payload["model"])
+            self.assertEqual({"effort": "medium"}, payload["reasoning"])
+            self.assertEqual("Judge rubric", payload["instructions"])
+            self.assertEqual(messages[1:], payload["input"])
+            self.assertFalse(payload["store"])
+            self.assertTrue(payload["stream"])
+            self.assertNotIn("tools", payload)
+
+    def test_partial_responses_stream_never_counts_as_a_report(self):
+        for kind in ("response.output_text.delta", "response.incomplete", "response.failed"):
+            with self.subTest(kind=kind), self.assertRaises(JudgeNotVerified):
+                frame = {"type": kind, "delta": '{"decision":"pass","reason":"partial"}'}
+                review_host._responses_content(("data: " + json.dumps(frame) + "\n\n").encode())
+
+    def test_changed_provider_endpoint_cannot_receive_session_fallback(self):
+        binding = review_host.main_binding(self.owner)
+        destination = SimpleNamespace(attestation=(binding.provider, binding.model, "chat_completions"),
+                                      base_url="https://changed.invalid/v1", api_key=self.loopback_credential)
+        with patch.object(review_host, "_bind_named", return_value=destination), patch.object(review_host, "_send") as send:
+            with self.assertRaises(JudgeUnavailable):
+                review_host.invoke(binding, [], 1)
+            send.assert_not_called()
 
     def test_unverified_runtime_never_opens_transport(self):
         unverified = SimpleNamespace(attestation=("custom:other", self.selected.model, "chat_completions"))
@@ -115,9 +177,9 @@ class ReviewHostTests(unittest.TestCase):
 
     def test_main_fallback_sends_resolved_effort_and_records_it_in_provenance(self):
         self.config["agent"] = {"reasoning_effort": "low",
-                                "reasoning_overrides": {"demo-contributor:free": "high"}}
+                                "reasoning_overrides": {"session-model": "high"}}
         self.resolve.return_value = {"enabled": True, "effort": "high"}
-        destination = SimpleNamespace(attestation=(self.selected.provider, "demo-contributor:free",
+        destination = SimpleNamespace(attestation=(self.selected.provider, "session-model",
                                                    "chat_completions"),
                                       base_url="http://127.0.0.1:99/v1", api_key=self.loopback_credential)
         report = '{"decision":"pass","reason":"Bound fixture"}'
@@ -130,12 +192,12 @@ class ReviewHostTests(unittest.TestCase):
         with patch.object(review_host, "_bind_named", return_value=destination, create=True), \
                 patch.object(review_host, "_send", return_value=data, create=True) as send:
             evidence = review_judge.evaluate(policy, run, artifact, invoke=review_host.invoke,
-                                            main=review_host.main_binding)
+                                            main=lambda: review_host.main_binding(self.owner))
         payload = send.call_args.args[2]
-        self.assertEqual("demo-contributor:free", payload["model"])
+        self.assertEqual("session-model", payload["model"])
         self.assertEqual("high", payload["reasoning_effort"])
         self.assertEqual({"source": "main", "alias": None, "provider": "custom:cpa-fixture",
-                          "model": "demo-contributor:free", "reasoning_effort": "high"}, evidence["judge"])
+                          "model": "session-model", "reasoning_effort": "high"}, evidence["judge"])
 
     def test_malformed_success_response_is_not_a_provider_unavailability(self):
         destination = SimpleNamespace(attestation=(self.selected.provider, self.selected.model, "chat_completions"),
