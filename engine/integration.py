@@ -178,7 +178,7 @@ def session_tool_guard(*, tool_name=None, args=None, session_id=None, **context)
 
 _COMMAND_HELP = (
     "**Orchestra chat commands**\n"
-    "- `/orchestra on|off|status|reset` (also `/orchestrate`): control this chat's structured workflow (default off).\n"
+    "- `/orchestra on|off|status|reset`: control this chat's structured workflow (default off).\n"
     "- `/orchestra routing on|off|status|reset`: control delegation in this chat (default on). Routing can use the alias table with the workflow off.\n"
     "- `/orchestra gates on|off|status|reset`: control this chat's Workflow Judge gates.\n"
     "- `/orchestra afk [status|off]`: defer questions while authorized work continues.\n"

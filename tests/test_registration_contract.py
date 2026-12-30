@@ -205,7 +205,7 @@ class RegistrationContractTests(unittest.TestCase):
 
     def test_entrypoint_registers_only_the_reviewed_surface(self):
         entry, calls = registration_calls()
-        self.assertCountEqual([kind for kind, _ in calls], ["provider", "skill", "tool", "hook", "slash", "slash", "cli"])
+        self.assertCountEqual([kind for kind, _ in calls], ["provider", "skill", "tool", "hook", "slash", "cli"])
         args = dict(calls)
         (provider,) = args["provider"]
         self.assertEqual("orchestra", provider.name)
@@ -221,9 +221,9 @@ class RegistrationContractTests(unittest.TestCase):
         self.assertEqual(HOOK, hook)
         self.assertIs(entry.session_tool_guard, callback)
         commands = dict(args for kind, args in calls if kind == "slash")
-        self.assertEqual({"orchestra", "orchestrate"}, set(commands))
-        self.assertIs(commands["orchestra"], commands["orchestrate"])
+        self.assertEqual({"orchestra"}, set(commands))
         help_text = commands["orchestra"]("help")
+        self.assertNotIn("`/orchestrate`", help_text)
         self.assertIn("/orchestra plan", help_text)
         self.assertIn("/orchestra gates", help_text)
         self.assertIn("/orchestra routing", help_text)

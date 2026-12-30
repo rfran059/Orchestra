@@ -378,7 +378,7 @@ Use `/orchestra` for the controls in this chat:
 | Command | What it changes |
 | --- | --- |
 | `/orchestra` or `/orchestra status` | Shows this chat's orchestration, routing and Judge switches, plus policy revision and alias count. |
-| `/orchestra on`, `/orchestra off`, `/orchestra reset` | Enables or pauses the structured workflow in this chat without changing routing. Reset returns to off. `/orchestrate` is an alias. |
+| `/orchestra on`, `/orchestra off`, `/orchestra reset` | Enables or pauses the structured workflow in this chat without changing routing. Reset returns to off. |
 | `/orchestra routing on`, `/orchestra routing off`, `/orchestra routing reset`, `/orchestra routing status` | Enables or pauses new Orchestra routing for this chat only. Reset returns to on. |
 | `/orchestra gates on`, `/orchestra gates off`, `/orchestra gates reset`, `/orchestra gates status` | Controls this chat's Workflow Judge reviews independently of routing. |
 | `/orchestra afk`, `/orchestra afk status`, `/orchestra afk off` | Starts away mode, reports the deferred count, or ends away mode and returns the queue in this chat. |

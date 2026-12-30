@@ -744,7 +744,18 @@ def _exercise(home, isolation, classified, timeline_render, rollback_rehearsal, 
         pin = {"revision": reply["revision"], **{key: selected[key] for key in ("provider", "model", "reasoning_effort")}}
         confirmed = {"goal": "Read a fixture", "alias": selected["alias"],
                      "min_context_tokens": reply["required_context_tokens"], "vision_required": False}
-        text = _route_one(scoped_provider, schemas, 0, confirmed, config)
+        # With no trusted session scope there must be no route and no debit,
+        # even with a valid policy and a task that would otherwise be eligible.
+        try:
+            _route_one(provider, schemas, 0, confirmed, config, context=None)
+        except DelegationRouteError as refusal:
+            assert "requires trusted session context" in str(refusal), str(refusal)
+        else:
+            raise AssertionError("Orchestra returned a route without trusted session context.")
+        unscoped = client.get(f"{prefix}/overview").json()
+        assert all(after_intake[key] == unscoped[key] for key in ("revision", "active", "events")), unscoped
+        print(f"PASS missing session scope refuses without a route or debit ({isolation})", flush=True)
+        text = _route_one(scoped_provider, schemas, 0, confirmed, config, context=None)
         assert text["label"] == "text" and text["fallback_providers"] == []
         assert (text["provider"], text["model"]) == (pin["provider"], pin["model"])
         print(f"PASS tiered handoff enters exact route admission ({isolation}; no provider calls)", flush=True)
@@ -758,10 +769,10 @@ def _exercise(home, isolation, classified, timeline_render, rollback_rehearsal, 
         else:
             assert len(modifications) == 1
             image_task = modifications[0]["args"]["tasks"][0]
-        vision = _route_one(scoped_provider, schemas, 0, image_task, config)
+        vision = _route_one(scoped_provider, schemas, 0, image_task, config, context=None)
         assert vision["label"] == "vision" and vision["fallback_providers"] == []
         try:
-            _route_one(scoped_provider, schemas, 0, {**image_task, "alias": "text"}, config)
+            _route_one(scoped_provider, schemas, 0, {**image_task, "alias": "text"}, config, context=None)
         except DelegationRouteError as refusal:
             assert "no_eligible_route" in str(refusal) and "text: vision_required" in str(refusal), str(refusal)
         else:
@@ -842,7 +853,7 @@ def _check_default_route():
     config = _load_config()
     provider = get_active_provider(config)
     assert provider.name == "default" and schema_extension(config) == ({}, "")
-    route = _route_one(provider, {}, 0, {"goal": "Check the previous route"}, config)
+    route = _route_one(provider, {}, 0, {"goal": "Check the previous route"}, config, context=None)
     assert route["model"] == "rollback-fixture" and "label" not in route
 
 
