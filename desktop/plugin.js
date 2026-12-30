@@ -3917,7 +3917,8 @@ function WorkflowJudgeSettings({ policy, dispatch, locked }) {
           workflow[0].toUpperCase() + workflow.slice(1),
         ] }, workflow)),
       ] }) : null,
-      jsx('p', { style: { ...S.muted, margin: 0 }, children: 'If both aliases are unavailable, Orchestra tries the Hermes main model.' }),
+      jsx('p', { style: { ...S.muted, margin: 0 }, children: 'On demand: review runs only when requested. Required: selected workflows need a Judge pass before approval or completion; other workflows stay on demand. A pass does not replace your approval.' }),
+      jsx('p', { style: { ...S.muted, margin: 0 }, children: 'If neither Judge alias is available, Orchestra tries the owning chat’s main model if it can verify that route.' }),
     ] }),
   })
 }
@@ -3940,23 +3941,29 @@ function ProviderGuardSettings({ state, dispatch }) {
   ] }) })
   const disabled = !routingDraftEditable(state)
   const edit = (field, value) => dispatch({ type: 'draft/provider-guard', field, value })
-  const checkbox = (label, key) => jsxs('label', { style: S.row, children: [
+  const control = { ...S.row, gap: '6px' }
+  const checkbox = (label, key) => jsxs('label', { style: control, children: [
     jsx('input', { type: 'checkbox', 'aria-label': label, checked: input[key], disabled,
-      onChange: (event) => edit(key, event.target.checked) }), label,
+      style: { margin: 0 }, onChange: (event) => edit(key, event.target.checked) }), label,
   ] })
   return jsx(Section, { title: 'Provider guard',
     note: 'Use the configured Hermes provider ID. The provider limit is separate from alias limits and the Hermes session total.',
     children: jsxs('div', { style: { display: 'grid', gap: '8px', minWidth: 0 }, children: [
-      jsxs('label', { style: S.row, children: ['Hermes provider', jsx('input', { type: 'text', 'aria-label': 'Hermes provider',
-        style: { ...S.input, width: 'min(100%, 16rem)', boxSizing: 'border-box' }, placeholder: 'custom:local',
-        value: input.provider, disabled, maxLength: 129, spellCheck: false, autoComplete: 'off',
-        'aria-describedby': error ? 'orchestra-provider-guard-error' : undefined,
-        onChange: (event) => edit('provider', event.target.value) })] }),
-      checkbox('Check availability', 'check_availability'), checkbox('Limit distinct models', 'limit_enabled'),
-      jsxs('label', { style: S.row, children: ['Provider model limit', jsx('input', { type: 'text', inputMode: 'numeric',
-        'aria-label': 'Provider model limit', style: S.input, value: input.limit, disabled: disabled || !input.limit_enabled,
-        'aria-describedby': error ? 'orchestra-provider-guard-error' : undefined,
-        onChange: (event) => edit('limit', event.target.value) })] }),
+      jsxs('div', { style: { ...S.row, columnGap: '12px', minWidth: 0, fontSize: '12px' }, children: [
+        jsxs('label', { style: control, children: ['Hermes provider', jsx('input', { type: 'text', 'aria-label': 'Hermes provider',
+          style: { ...S.input, width: 'min(100%, 8rem)', boxSizing: 'border-box' }, placeholder: 'custom:local',
+          value: input.provider, disabled, maxLength: 129, spellCheck: false, autoComplete: 'off',
+          'aria-describedby': error ? 'orchestra-provider-guard-error' : undefined,
+          onChange: (event) => edit('provider', event.target.value) })] }),
+        jsxs('div', { style: { ...S.row, columnGap: '12px', minWidth: 0 }, role: 'group', 'aria-label': 'Provider limits', children: [
+          checkbox('Check availability', 'check_availability'), checkbox('Limit distinct models', 'limit_enabled'),
+          jsxs('label', { style: control, children: ['Provider model limit', jsx('input', { type: 'text', inputMode: 'numeric',
+            'aria-label': 'Provider model limit', style: { ...S.input, width: '7ch', boxSizing: 'content-box' },
+            value: input.limit, disabled: disabled || !input.limit_enabled,
+            'aria-describedby': error ? 'orchestra-provider-guard-error' : undefined,
+            onChange: (event) => edit('limit', event.target.value) })] }),
+        ] }),
+      ] }),
       error ? jsx('p', { id: 'orchestra-provider-guard-error', role: 'alert', style: S.error, children: error }) : null,
     ] }) })
 }

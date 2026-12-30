@@ -965,6 +965,12 @@ if (FOUND) {
     assert.doesNotMatch(settings(), /aria-label="(?:Check availability|Limit distinct models)"/)
     health(true)
     const field = (label) => settings().match(new RegExp(`<input[^>]*aria-label="${label}"[^>]*>`))?.[0]
+    assert.match(field('Hermes provider'), /width:min\(100%, 8rem\)/)
+    const row = settings().match(/<div style="[^"]*display:flex;[^"]*flex-wrap:wrap[^"]*" role="group" aria-label="Provider limits">([^]*?)<\/div>/)?.[1]
+    assert.ok(row, 'the provider limits share a responsive row')
+    for (const label of ['Check availability', 'Limit distinct models', 'Provider model limit']) {
+      assert.ok(row.includes(`aria-label="${label}"`))
+    }
     assert.match(field('Provider model limit'), /value="1"/)
     assert.match(settings(), /<output[^>]*aria-label="Max parallel"[^>]*>27<\/output>/)
     assert.equal(state.dirty, false)
