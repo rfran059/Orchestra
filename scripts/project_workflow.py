@@ -42,6 +42,7 @@ PLAYBOOK_INTENTS = {
     'bugfix': ('fix a defect', 'Reproduce a defect and restore intended behavior.'),
     'refactor': ('refactor without changing behavior', 'Improve structure while preserving behavior.'),
     'ship': ('prepare a release', 'Review release evidence and prepare a rollback plan.'),
+    'artifact': ('review a deliverable', 'Review a finished document, design, or other deliverable against its requirements.'),
 }
 ROW_LIMIT = 100
 GIT_TIMEOUT = 60

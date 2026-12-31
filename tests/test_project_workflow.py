@@ -573,7 +573,8 @@ class PlaybookChooserTests(unittest.TestCase):
         self.assertEqual(catalog(), [{key: choice[key] for key in ('id', 'title', 'checks')}
                                      for choice in available['choices']])
         inputs = {'investigate': 'investigate a question', 'feature': 'add a feature', 'bugfix': 'fix a defect',
-                  'refactor': 'refactor without changing behavior', 'ship': 'prepare a release'}
+                  'refactor': 'refactor without changing behavior', 'ship': 'prepare a release',
+                  'artifact': 'review a deliverable'}
         for entry in catalog():
             for task in (entry['id'], inputs[entry['id']]):
                 with self.subTest(task=task):

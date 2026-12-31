@@ -899,13 +899,14 @@ function* elements(node) {
 
 function mountPanel(ctx, { runAliasAutosave = false, runProviderHealth = false, runProjects = false } = {}) {
   let state, effect, aliasEffect, aliasState, effectIndex, healthEffect, healthDeps, stopHealth, projectsEffect, projectsDeps
+  let autosave = runAliasAutosave
   const refs = []
   let refIndex = 0
   const hooks = {
     useEffect: (setup, dependencies) => {
       const index = effectIndex++
       if (index === 0) effect ??= setup
-      else if (index === 1 && runAliasAutosave && dependencies[0] !== aliasState) {
+      else if (index === 1 && autosave && dependencies[0] !== aliasState) {
         aliasState = dependencies[0]
         aliasEffect = setup
       } else if (index === 2 && runProviderHealth && !dependencies.every((value, i) => value === healthDeps?.[i])) {
@@ -957,6 +958,7 @@ function mountPanel(ctx, { runAliasAutosave = false, runProviderHealth = false, 
     briefInput: () => [...elements(panel())].find(({ type, props }) => type === 'input' && props.max === 64000).props,
     parallelInput: () => [...elements(panel())].find(({ type, props }) => type === 'input' && props.max === 12).props,
     snapshot: () => find(mod.SettingsView).state,
+    runAutosave() { autosave = true; panel() },
     unmount() { stopHealth?.(); unmount() },
   }
 }
@@ -991,7 +993,7 @@ test('provider health is read-only and a failed poll removes Offline without los
   assert.equal(calls.filter(([url]) => url === '/provider-health').length, 2)
 })
 
-test('alias autosave excludes provider edits and keeps unfinished input for a verified manual save', async (t) => {
+test('alias autosave excludes unfinished provider input and each structured commit is verified', async (t) => {
   let revision = 3
   let committed = policy()
   const writes = []
@@ -1006,7 +1008,7 @@ test('alias autosave excludes provider edits and keeps unfinished input for a ve
       revision += 1
     }
     return { ok: true, revision, policy: committed }
-  } }, { runAliasAutosave: true, runProviderHealth: true })
+  } }, { runProviderHealth: true })
   t.after(panel.unmount)
   await flushRequests()
   panel.snapshot()
@@ -1023,7 +1025,7 @@ test('alias autosave excludes provider edits and keeps unfinished input for a ve
   assert.equal(panel.button('Save policy').disabled, true)
   panel.briefInput().onChange({ target: { value: '14000' } })
   panel.click('fast status: enabled')
-  panel.snapshot()
+  panel.runAutosave()
   await flushRequests()
   assert.equal(writes.length, 1)
   assert.equal(writes[0].aliases.fast.enabled, false)
@@ -1032,13 +1034,20 @@ test('alias autosave excludes provider edits and keeps unfinished input for a ve
   assert.equal(panel.find('input', 'Provider model limit').value, '1.5')
   assert.equal(panel.find('input', 'Check availability').checked, true)
   assert.equal(panel.snapshot().draft.max_brief_bytes, 14000)
-  change('Provider model limit', { value: '8' })
-  panel.click('Save policy')
+  const limit = panel.find('input', 'Provider model limit')
+  limit.onChange({ target: { value: '8' } })
+  limit.onBlur()
+  panel.snapshot()
   await flushRequests()
   assert.equal(writes.length, 2)
   assert.deepEqual(writes[1].provider_guard, { provider: 'custom:my-local', check_availability: true, limit_enabled: true, limit: 8 })
-  assert.equal(writes[1].max_brief_bytes, 14000)
-  assert.match(panel.snapshot().message.text, /Saved and verified at revision 5/)
+  assert.equal(writes[1].max_brief_bytes, 12000)
+  panel.briefInput().onBlur()
+  panel.snapshot()
+  await flushRequests()
+  assert.equal(writes.length, 3)
+  assert.equal(writes[2].max_brief_bytes, 14000)
+  assert.match(panel.snapshot().message.text, /Saved and verified at revision 6/)
   assert.equal(panel.snapshot().dirty, false)
 })
 
@@ -1063,7 +1072,6 @@ test('reconciling an ambiguous alias autosave retains the provider draft', async
   panel.snapshot()
   await flushRequests()
   panel.find('input', 'Hermes provider').onChange({ target: { value: 'custom:my-local' } })
-  panel.find('input', 'Check availability').onChange({ target: { checked: true } })
   panel.click('fast status: enabled')
   panel.snapshot()
   await flushRequests()
@@ -1074,7 +1082,7 @@ test('reconciling an ambiguous alias autosave retains the provider draft', async
   assert.equal(reconciled.savedUnverified, false)
   assert.equal(reconciled.dirty, true)
   assert.equal(reconciled.draft.provider_guard?.provider, 'custom:my-local')
-  assert.equal(reconciled.draft.provider_guard?.check_availability, true)
+  assert.equal(reconciled.draft.provider_guard?.check_availability, false)
 })
 
 test('session-slot edits autosave without touching admission limits even when activity is unavailable', async (t) => {
@@ -1252,6 +1260,21 @@ test('overview separates unbounded from remaining admissions and states the roll
   assert.equal(mod.admissionAllowance({ alias: 'fast', used: null, limit: 5 }, current.aliases.fast), 'Admission count unavailable')
 })
 
+test('structured autosave applies named controls only and cannot submit raw JSON', () => {
+  const { overview: view } = mod.normalizeOverview(overview())
+  const edited = { ...view.policy, enabled: !view.policy.enabled, review: {
+    mode: 'on_demand', primary_alias: null, fallback_alias: null, required_workflows: [],
+  } }
+  const saved = mod.controlAutoPolicy(view.policy, edited, ['review'])
+  assert.equal(saved.enabled, view.policy.enabled)
+  assert.equal(saved.review.mode, 'on_demand')
+  const loaded = mod.reducer(mod.initialState(), { type: 'load/ok', overview: view })
+  const raw = mod.reducer(loaded, { type: 'draft/json', text: mod.dumpPolicy(edited) })
+  const attempted = mod.reducer(raw, { type: 'draft/review', field: 'mode', value: 'off', autosave: true })
+  assert.equal(attempted, raw)
+  assert.equal(mod.canSave(raw), true)
+})
+
 test('overview renders a snapshot recovery time only for a trusted exhausted admission count', () => {
   const asOf = 1766200000
   const reopensAt = asOf + 120
@@ -1259,13 +1282,14 @@ test('overview renders a snapshot recovery time only for a trusted exhausted adm
     const input = overview({ admissions_as_of: snapshot, active: [row], events: [], runs: [], workflows: [] })
     const { overview: view } = mod.normalizeOverview(input)
     return [...elements(mod.OverviewView({ overview: view }))].flatMap(({ props }) =>
-      typeof props.children === 'string' ? [props.children] : [])
+      [props.children, props.title].filter((value) => typeof value === 'string'))
   }
   const full = { alias: 'fast', used: 7, limit: 5, reopens_at: reopensAt }
   const ready = rendered(full)
   const timestamp = new Date(reopensAt * 1000).toLocaleString()
   assert.ok(ready.some((text) => text.includes(`Headroom reopens ${timestamp}`)), ready.join('\n'))
-  assert.ok(ready.some((text) => /snapshot.*no new admissions.*not provider availability/i.test(text)))
+  assert.ok(ready.some((text) => /snapshot.*no new tasks.*not a provider availability check/i.test(text)))
+  assert.ok(ready.includes('7 / 5 · Full'))
   for (const [row, snapshot] of [
     [{ ...full, reopens_at: asOf }, asOf], [{ ...full, reopens_at: '1766200120' }, asOf],
     [{ ...full, reopens_at: asOf + 3601 }, asOf], [full, null], [{ ...full, limit: 4 }, asOf],
@@ -1299,7 +1323,7 @@ test('alias table has no details or availability editor and remains save-capable
   assert.equal(panel.find('button', 'fast availability: configured'), undefined)
   assert.equal(panel.find('input', 'Context tokens'), undefined)
   panel.parallelInput().onChange({ target: { value: '5' } })
-  assert.equal(panel.button('Save policy').disabled, false)
+  assert.equal(panel.button('Save policy').disabled, true)
 })
 
 test('migration review loads a disabled draft locally, then only explicit Save writes', async (t) => {
@@ -1467,7 +1491,7 @@ test('opening and filtering Timeline makes no writes and keeps the unsaved Setti
   assert.equal(panel.parallelInput()['aria-describedby'], 'orchestra-task-cap-help orchestra-committed-max-parallel')
   assert.equal(panel.find('span', 'Saved: 2 (revision 1)').id, 'orchestra-committed-max-parallel')
   assert.equal(panel.find('span', 'Unsaved changes').title, 'Unsaved draft. Switching Orchestra tabs keeps your edits without changing the saved policy.')
-  assert.equal(panel.button('Save policy').disabled, false)
+  assert.equal(panel.button('Save policy').disabled, true)
   panel.click('Discard draft')
   assert.equal(panel.parallelInput().value, '2')
   assert.equal(panel.parallelInput()['aria-describedby'], 'orchestra-task-cap-help')
@@ -1671,7 +1695,7 @@ test('confirmed policy save rereads an opened Approval queue before returning to
   await submitQueue(panel)
   assert.ok(panel.find('td', 'Readiness not approved'))
   panel.click('Settings')
-  panel.parallelInput().onChange({ target: { value: '5' } })
+  panel.editor().onChange({ target: { value: mod.dumpPolicy({ ...panel.snapshot().draft, max_parallel: 5 }) } })
   panel.click('Save policy')
   await flushRequests()
   panel.click('Overview')
@@ -2112,7 +2136,7 @@ test('Workflow Judge settings save both alias choices and alias autosave preserv
   choose('Fallback judge model', 'reserved')
   assert.deepEqual(mod.policyChangeSummary(snapshot.policy, panel.snapshot().draft).controls,
     ['Workflow Judge mode: Off → On demand', `Workflow Judge model: Not set → ${name}`, 'Fallback judge model: Not set → reserved'])
-  await panel.button('Save policy').onClick()
+  panel.runAutosave()
   await flushRequests()
   assert.deepEqual(snapshot.policy.review, { mode: 'on_demand', primary_alias: name, fallback_alias: 'reserved', required_workflows: [] })
   const checkbox = panel.find('input', 'reserved judge only')
@@ -2122,7 +2146,7 @@ test('Workflow Judge settings save both alias choices and alias autosave preserv
   const pending = panel.snapshot()
   assert.equal(mod.aliasAutoPolicy(pending.overview.policy, pending.draft).aliases.reserved.judge_only, true)
   assert.equal(mod.aliasAutoPolicy(pending.overview.policy, pending.draft).review.fallback_alias, 'reserved')
-  panel.click('Save policy')
+  panel.runAutosave()
   await flushRequests()
   assert.equal(snapshot.policy.aliases.reserved.judge_only, true)
   assert.equal(snapshot.policy.review.fallback_alias, 'reserved')
@@ -2402,6 +2426,7 @@ async function exerciseArchiveSaveOverlap(t, archiveBeforeSave) {
     assert.equal(overviewReads, 2, 'archive activity is still in flight')
   }
   panel.click('Settings')
+  panel.editor().onChange({ target: { value: mod.dumpPolicy(panel.snapshot().draft) } })
   panel.click('Save policy')
   assert.equal(panel.snapshot().saving, true, 'save must remain in flight')
   if (!archiveBeforeSave) {
@@ -2841,7 +2866,7 @@ test('policy recovery guidance appears only when committed policy cannot be read
   await flushRequests()
   assert.equal(guidance(), undefined, 'a failed activity read alone does not need policy recovery')
   panel.parallelInput().onChange({ target: { value: '5' } })
-  assert.equal(panel.button('Save policy').disabled, false)
+  assert.equal(panel.button('Save policy').disabled, true)
 
   policyReadable = false
   panel.click('Refresh')
@@ -2856,7 +2881,7 @@ test('policy recovery guidance appears only when committed policy cannot be read
   await flushRequests()
   assert.equal(guidance(), undefined)
   assert.equal(panel.parallelInput().value, '5')
-  assert.equal(panel.button('Save policy').disabled, false)
+  assert.equal(panel.button('Save policy').disabled, true)
   assert.ok(calls.every(([path, method]) => ['/overview', '/policy'].includes(path) && method === 'GET'))
 })
 
@@ -3289,7 +3314,7 @@ test('the Effort pill wraps to the first advertised level and saves that level',
   assert.equal(panel.find('button', 'fast effort: default'), undefined)
   assert.ok(panel.button('fast effort: low'))
   assert.equal(panel.snapshot().aliasSavePending, true)
-  panel.click('Save policy')
+  panel.runAutosave()
   await flushRequests()
   assert.deepEqual(writes, ['low'])
   assert.equal(panel.snapshot().overview.policy.aliases.fast.reasoning_effort, 'low')
@@ -3421,7 +3446,7 @@ test('alias table adds aliases and edits ratings, descriptions, and controls in 
   assert.equal(aliases().fast, undefined)
 
   const beforeSave = panel.snapshot().draft
-  panel.click('Save policy')
+  panel.runAutosave()
   await flushRequests()
   await flushRequests()
   assert.ok(calls.includes('PUT /policy'))
@@ -3669,7 +3694,7 @@ test('alias table saves a concrete advertised effort when changing to a model wi
   assert.equal(panel.snapshot().draft.aliases.fast.context_tokens, 64000)
   assert.equal(panel.snapshot().draft.aliases.fast.vision, false)
   assert.equal(panel.find('button', 'fast effort: Auto'), undefined)
-  panel.click('Save policy')
+  panel.runAutosave()
   await flushRequests()
   await flushRequests()
   assert.equal(metadataCalls.length, 1, 'known metadata must be reused by the save preflight')
@@ -3709,7 +3734,7 @@ test('catalog refresh and an unrelated save preserve exact effort selections and
   assert.match(panel.button('fast effort: low').title, /not advertised/i)
   panel.find('input', 'smart IQ').onChange({ target: { value: '77' } })
   panel.find('input', 'smart IQ').onBlur()
-  panel.click('Save policy')
+  panel.runAutosave()
   await flushRequests()
   assert.equal(writes, 1)
   assert.deepEqual(efforts(committed.aliases), expected)
@@ -3759,7 +3784,7 @@ test('alias deletion waits for a saved judge selection to be changed explicitly'
   const refused = mod.reducer(draft, action('alias/remove', { name: 'fast' }))
   assert.deepEqual(refused.draft, draft.draft)
   assert.equal(refused.aliasSavePending, false)
-  assert.match(refused.aliasError, /Change the Workflow Judge selection.*Save policy/)
+  assert.match(refused.aliasError, /Change the Workflow Judge selection.*wait for it to save/)
   const saved = loaded({ policy: draft.draft })
   const removed = mod.reducer(saved, action('alias/remove', { name: 'fast' }))
   assert.equal(removed.draft.aliases.fast, undefined)
@@ -3986,8 +4011,9 @@ test('an inactive stored provider guard does not silently block an unrelated sav
   const state = panel.snapshot()
   assert.equal(state.dirty, true)
   assert.equal(mod.canSave(state), true)
-  assert.equal(panel.button('Save policy').disabled, false)
-  panel.click('Save policy')
+  assert.equal(panel.button('Save policy').disabled, true)
+  panel.briefInput().onBlur()
+  panel.runAutosave()
   await flushRequests()
   await flushRequests()
   assert.equal(writes.length, 1)

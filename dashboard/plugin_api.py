@@ -255,7 +255,7 @@ def _configured_context_window(config, provider, model, settings):
 
 def _loopback_models_route(config, provider):
     """Get an exact configured loopback models URL, never one supplied by the caller."""
-    if not isinstance(config, dict) or not provider.startswith("custom:"):
+    if not isinstance(config, dict) or not isinstance(provider, str) or not provider.startswith("custom:"):
         return None
     providers = config.get("providers")
     if not isinstance(providers, dict):
@@ -281,33 +281,42 @@ def _loopback_models_route(config, provider):
 class _LocalCatalogRead:
     """Read at most once per local endpoint per panel load, including failures."""
 
-    def __init__(self):
-        self.deadline = monotonic() + 1.25
+    def __init__(self, *, budget=1.25, io_timeout=0.5):
+        self.deadline = monotonic() + budget
+        self.io_timeout = io_timeout
         self.endpoints = {}
 
     def model(self, config, provider, model):
+        _, models = self.inventory(config, provider)
+        return models.get(model, {})
+
+    def inventory(self, config, provider):
         route = _loopback_models_route(config, provider)
         if route is None:
-            return {}
+            return "unknown", {}
         if route not in self.endpoints:
             self.endpoints[route] = self._read(route)
-        return self.endpoints[route].get(model, {})
+        return self.endpoints[route]
 
     def _read(self, route):
         remaining = self.deadline - monotonic()
         if remaining <= 0:
-            return {}
+            return "unknown", {}
         scheme, host, port, path = route
         connect = HTTPSConnection if scheme == "https" else HTTPConnection
         try:
             limit = 512 * 1024
-            with closing(connect(host, port, timeout=min(remaining, 0.5))) as client:
+            with closing(connect(host, port, timeout=min(remaining, self.io_timeout))) as client:
+                try:
+                    client.connect()
+                except ConnectionRefusedError:
+                    return "offline", {}
                 # No credential, proxy or redirect; this only reads a models list.
                 client.request("GET", path, headers={"Accept": "application/json"})
                 with client.getresponse() as response:
                     raw = response.read(limit + 1) if response.status == 200 else b""
             if not raw or len(raw) > limit:
-                return {}
+                return "unknown", {}
             rows = json.loads(raw)["data"]
             models, seen = {}, set()
             for row in rows:
@@ -319,9 +328,21 @@ class _LocalCatalogRead:
                 else:
                     models[model] = row
                 seen.add(model)
-            return models
+            return ("online" if models else "unknown"), models
         except (OSError, HTTPClientError, KeyError, TypeError, ValueError, RecursionError):
-            return {}
+            return "unknown", {}
+
+
+def _local_provider_health(provider):
+    # Dashboard observation only. An open catalog cannot authorize a bound worker.
+    try:
+        from hermes_cli.config import load_config_readonly
+        config = load_config_readonly()
+    except (ImportError, OSError, ValueError):
+        return "unknown"
+    # Windows loopback may take about two seconds to report connection refusal.
+    status, _ = _LocalCatalogRead(budget=2.5, io_timeout=2.5).inventory(config, provider)
+    return status
 
 
 def _local_reasoning_efforts(model):
@@ -498,14 +519,33 @@ def _delegation_readback(host):
     return {"delegation": read()} if callable(read) else {}
 
 
+def _routing_check(store, result, identify):
+    policy, revision = result["policy"], result["revision"]
+    eligible = [name for name, alias in policy["aliases"].items()
+                if alias["enabled"] and alias["availability"] == "configured" and not alias.get("judge_only")]
+    if not eligible:
+        return {"status": "no_routes", "sampled": 0, "selected": 0}
+    scenarios = [{"alias": name, "brief_bytes": 1, "vision_required": False} for name in eligible[:12]]
+    try:
+        preview = store.preview_route_batch(scenarios, revision=revision,
+            draft={"revision": revision, "policy": {**policy, "enabled": True}}, identify=identify)
+    except Exception:
+        return {"status": "unverified", "sampled": 0, "selected": 0}
+    selected = sum(row["proposed"]["selected"] is not None for row in preview["rows"])
+    return {"status": "simulated", "sampled": len(scenarios), "selected": selected}
+
+
 @router.get("/overview")
 def overview(request: Request):
     try:
         host, _, _, workflow = _modules()
         identify = _identify_from_request(request)
         # Construct the response here too: corrupt stored text can fail UTF-8 encoding.
-        result = host.profile_state().overview(identify=identify)
+        store = host.profile_state()
+        result = store.overview(identify=identify)
         return _ok({"ok": True, **result, **_delegation_readback(host), "workflows": workflow.catalog(),
+                    "workflow_engine_passed": workflow.check_lifecycle(),
+                    "routing_check": _routing_check(store, result, identify),
                     "model_catalog": _model_catalog_for_policy(result.get("policy"))})
     except Exception:
         return _error(503, "Orchestra state is unavailable.")
@@ -608,6 +648,8 @@ def read_provider_health(request: Request):
         status = "unknown"
         if supported and guard.get("check_availability") is True:
             observation = probe(provider)
+            if observation == "unknown":
+                observation = _local_provider_health(provider)
             if observation in ("online", "offline") and store.read_policy_snapshot()[0] == revision:
                 status = observation
         return _ok({"supported": supported, "revision": revision,

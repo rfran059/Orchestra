@@ -14,6 +14,7 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sqlite3
+import socket
 import sys
 import tempfile
 from types import ModuleType, SimpleNamespace
@@ -159,6 +160,74 @@ class PolicyReadbackTests(unittest.TestCase):
         self.host.observe_provider = lambda _: self.fail("Readiness must not be probed for a cap-only rule")
         self.assertEqual(self.client.get("/provider-health", headers=headers).json(),
                          {"supported": True, "revision": saved + 1, "provider": provider, "status": "unknown"})
+
+    def test_overview_checks_exercise_routes_and_workflows_without_recording_evidence(self):
+        snapshot = self.state.read_policy_snapshot()
+        response = self.client.get("/overview", headers={"x-test-admitted": "1"})
+        self.assertEqual(200, response.status_code)
+        body = response.json()
+        self.assertTrue(body["workflow_engine_passed"])
+        self.assertEqual({"status": "simulated", "sampled": 1, "selected": 1}, body["routing_check"])
+        self.assertIn("artifact", {item["id"] for item in body["workflows"]})
+        self.assertEqual(snapshot, self.state.read_policy_snapshot())
+        self.assertEqual([0], [row["used"] for row in self.state.overview()["active"]])
+
+    def test_provider_health_observes_keyless_loopback_without_relaxing_guard_or_saving(self):
+        class Catalog(BaseHTTPRequestHandler):
+            status = 200
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if self.path != "/v1/models" or "Authorization" in self.headers:
+                    self.send_error(400)
+                    return
+                self.send_response(self.status)
+                self.end_headers()
+                if self.status == 200:
+                    self.wfile.write(b'{"object":"list","data":[{"id":"fixture-model"}]}')
+
+        provider = "custom:isolated"
+        self.state = State(self.state_path, provider_guard=True)
+        self.state.upgrade_admission_storage()
+        self.state.upgrade_bound_start_storage()
+        saved = self.state.save_policy(self.revision, {**self.policy, "provider_guard": {
+            "provider": provider, "check_availability": True,
+        }}, identify=lambda name: {"status": "named", "selector": name})
+        self.host.provider_guard_supported = lambda: True
+        self.host.observe_provider = lambda _: "unknown"  # Admission binder cannot use a keyless provider.
+        host_config = ModuleType("hermes_cli.config")
+        entry = {}
+        host_config.load_config_readonly = lambda: {"providers": {"isolated": entry}}
+
+        def status():
+            response = self.client.get("/provider-health", headers={"x-test-admitted": "1"})
+            self.assertEqual(200, response.status_code)
+            body = response.json()
+            self.assertEqual((True, saved[0], provider), (body["supported"], body["revision"], body["provider"]))
+            return body["status"]
+
+        with patch.dict(sys.modules, {"hermes_cli.config": host_config}):
+            # A reserved but non-listening TCP port gives a real connection refusal.
+            with closing(socket.socket()) as closed_port:
+                closed_port.bind(("127.0.0.1", 0))
+                entry["base_url"] = f"http://127.0.0.1:{closed_port.getsockname()[1]}/v1"
+                self.assertEqual("offline", status())
+
+            with ThreadingHTTPServer(("127.0.0.1", 0), Catalog) as server:
+                thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+                thread.start()
+                try:
+                    entry["base_url"] = f"http://127.0.0.1:{server.server_port}/v1"
+                    self.assertEqual("online", status())
+                    Catalog.status = 401
+                    self.assertEqual("unknown", status())
+                finally:
+                    server.shutdown()
+                    thread.join(timeout=2)
+
+        self.assertEqual(saved, self.state.read_policy_snapshot())
 
     def test_policy_read_requires_auth_and_returns_exact_policy_with_no_store(self):
         denied = self.client.get("/policy")

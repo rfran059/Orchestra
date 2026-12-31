@@ -18,5 +18,5 @@ def register(ctx):
     ctx.register_tool("orchestra_workflow", "orchestra", TOOL_SCHEMA, chat_workflow)
     ctx.register_hook("pre_tool_call", session_tool_guard)
     ctx.register_command("orchestra", chat_command, description="Control Orchestra for this chat.",
-                         args_hint="<help|status|on|off|reset|gates ...|routing ...|afk ...|plan ...>")
+                         args_hint="<help|status|doctor|catalog|on|off|reset|gates ...|routing ...|afk ...|plan ...>")
     register_operator(ctx)

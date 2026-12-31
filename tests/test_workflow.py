@@ -59,7 +59,7 @@ def to_ready(workflow_id, artifact="src/example.py", revision=4):
 class CatalogTests(unittest.TestCase):
     def test_catalog_is_fixed_compact_and_fresh(self):
         self.assertEqual(
-            ["investigate", "feature", "bugfix", "refactor", "ship"],
+            ["investigate", "feature", "bugfix", "refactor", "ship", "artifact"],
             [item["id"] for item in catalog()],
         )
         entries = catalog()
@@ -80,7 +80,7 @@ class CatalogTests(unittest.TestCase):
         entries.append({"id": "extra", "title": "Extra", "checks": []})
         self.assertEqual(
             [item["id"] for item in catalog()],
-            ["investigate", "feature", "bugfix", "refactor", "ship"],
+            ["investigate", "feature", "bugfix", "refactor", "ship", "artifact"],
         )
         self.assertNotIn("tampered_check", catalog()[0]["checks"])
         self.assertNotIn("extra", [item["id"] for item in catalog()])

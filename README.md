@@ -32,4 +32,4 @@ This is a development checkout. Start with the [host compatibility checks](docs/
 
 To test without installing, follow [Start from a fresh checkout](docs/harness.md#start-from-a-fresh-checkout). The [pinned host lane](docs/harness.md#run-the-pinned-host-lane-by-itself) uses isolated fixtures rather than live credentials or model endpoints. See the [operator guide](docs/operator.md) for controls and rollback, and the [control plane](docs/control-plane.md) for enforcement boundaries. Orchestra does not replace a process sandbox or repository permissions.
 
-[MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+[Four-stack command, tool, and skill audit](docs/command-skill-audit.md) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

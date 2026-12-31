@@ -283,6 +283,11 @@ _WORKFLOW_SPECS: Final[tuple[_WorkflowSpec, ...]] = (
             "rollback_plan_ready",
         ),
     ),
+    _WorkflowSpec(
+        id="artifact",
+        title="Artifact review",
+        checks=("review_scope_defined", "artifact_identified", "requirements_checked", "disposition_recorded"),
+    ),
 )
 _WORKFLOW_BY_ID: Final = MappingProxyType(
     {spec.id: spec for spec in _WORKFLOW_SPECS}
@@ -503,7 +508,7 @@ def _replace_artifact(
 
 
 def catalog() -> list[dict[str, Any]]:
-    """Return fresh metadata for the five fixed workflow playbooks."""
+    """Return fresh metadata for the supported workflow playbooks."""
     return [
         {
             "id": spec.id,
@@ -537,6 +542,24 @@ def validate_run(run: Any) -> dict:
     """Validate a run mapping and return an independent copy in canonical shape."""
     _validate_run(run)
     return deepcopy(run)
+
+
+def check_lifecycle():
+    """Exercise every playbook in memory without persisting evidence or calling a Judge."""
+    try:
+        for entry in catalog():
+            run = transition(create(entry['id'], 'diagnostic-fixture', 0), 'start')
+            run = transition(run, 'submit')
+            if run['state'] != 'verifying' or list(run['evidence']['checks']) != entry['checks']:
+                return False
+            for check in entry['checks']:
+                run = transition(run, 'record_check', actor='operator', check=check, outcome='pass')
+            run = transition(transition(run, 'request_review'), 'complete')
+            if validate_run(run)['state'] != 'complete':
+                return False
+    except WorkflowError:
+        return False
+    return True
 
 
 _OPERATOR_STATES = {"record_check": "verifying", "approve": "review"}

@@ -700,7 +700,7 @@ if (FOUND) {
         assert.ok(overviewMarkup.includes(`aria-label="View queued run ${id}"`))
         assert.doesNotMatch(overviewMarkup, /Workflow run details|a{64}/)
         assert.match(overviewMarkup, /Headroom reopens/)
-        assert.match(overviewMarkup, /assume no new admissions, and reflect local policy, not provider availability/)
+        assert.match(overviewMarkup, /assumes no new tasks and is not a provider availability check/)
       }
     })
   }
@@ -860,7 +860,7 @@ if (FOUND) {
   test('real React does not fill in an incomplete routing record or expose unexpected fields', () => {
     const view = mod.normalizeOverview(overview({ events: [
       { id: 4, at: 1766200000, kind: 'route_admitted', detail: {
-        role: 'scout', alias: 'sk-synthetic123', reason: 'invalid reason text', skipped: [{ alias: 'https://example.invalid/', reason: 'inactive' }],
+        role: 'scout', alias: '«redacted:sk-…»', reason: 'invalid reason text', skipped: [{ alias: 'https://example.invalid/', reason: 'inactive' }],
       } },
     ] })).overview
     const markup = render(React.createElement(mod.TimelineView, { overview: view, filter: 'all' }))
@@ -882,18 +882,19 @@ if (FOUND) {
     assert.doesNotMatch(failed, /Showing 0|No audit events/)
   })
 
-  test('real React shows measured admissions and does not invent a zero count', () => {
-    const configured = policy({ aliases: { 'task-run': alias({ request_limit: 5 }) }, roles: { scout: ['task-run'] } })
-    for (const [active, expected] of [
-      [[{ alias: 'task-run', used: 4, limit: 5 }], '4 admitted · 1 remaining · rolling 3,600s'],
-      [[{ alias: 'task-run', used: 0, limit: 5 }], '0 admitted · 5 remaining · rolling 3,600s'],
-      [[{ alias: 'task-run', used: -1, limit: 5 }], 'Admission count unavailable'],
-      [[], 'Admission count unavailable'],
+  test('real React shows accepted tasks with or without a limit and does not invent a zero count', () => {
+    for (const [limit, active, display, detail] of [
+      [5, [{ alias: 'task-run', used: 4, limit: 5 }], '4 / 5', '4 admitted · 1 remaining · rolling 3,600s'],
+      [5, [{ alias: 'task-run', used: 0, limit: 5 }], '0 / 5', '0 admitted · 5 remaining · rolling 3,600s'],
+      [0, [{ alias: 'task-run', used: 4, limit: 0 }], '4', '4 admitted · no admission ceiling · rolling 3,600s'],
+      [5, [{ alias: 'task-run', used: -1, limit: 5 }], '—', 'Admission count unavailable'],
+      [5, [], '—', 'Admission count unavailable'],
     ]) {
+      const configured = policy({ aliases: { 'task-run': alias({ request_limit: limit }) }, roles: { scout: ['task-run'] } })
       const { ok, overview: view } = mod.normalizeOverview(overview({ policy: configured, active }))
       assert.equal(ok, true)
       const markup = render(React.createElement(mod.OverviewView, { overview: view }))
-      assert.ok(markup.includes(`>${expected}</td>`), `expected admission cell ${expected}`)
+      assert.ok(markup.includes(`title="${detail}">${display}</span></td>`), `expected accepted count ${display}: ${detail}`)
     }
   })
 
@@ -908,7 +909,7 @@ if (FOUND) {
       const overviewMarkup = render(React.createElement(mod.OverviewView, { overview: view }))
       assert.match(overviewMarkup, /Activity unavailable/)
       assert.match(overviewMarkup, /Stored audit event is invalid\./)
-      assert.match(overviewMarkup, /Model catalog/)
+      assert.match(overviewMarkup, />Orchestra checks<\/h2>/)
       assert.match(overviewMarkup, /qwen-fast/)
       assert.doesNotMatch(overviewMarkup, /No workflow runs in this profile\./)
       assert.doesNotMatch(overviewMarkup, /No policy or routing activity recorded yet\./)
@@ -962,6 +963,7 @@ if (FOUND) {
     }
     health(false)
     assert.match(settings(), /Provider guard is not supported/)
+    assert.match(settings(), /<h2[^>]*>Local Provider Guard<\/h2>/)
     assert.doesNotMatch(settings(), /aria-label="(?:Check availability|Limit distinct models)"/)
     health(true)
     const field = (label) => settings().match(new RegExp(`<input[^>]*aria-label="${label}"[^>]*>`))?.[0]
@@ -1065,6 +1067,27 @@ if (FOUND) {
     assert.match(settings(invalid), />Max parallel must be a whole number from 1 to 12\.</)
   })
 
+  test('workflow catalog distinguishes Required, On demand, and Off from exact saved policy', () => {
+    const artifact = { id: 'artifact', title: 'Artifact review', checks: [
+      'review_scope_defined', 'artifact_identified', 'requirements_checked', 'disposition_recorded',
+    ] }
+    for (const mode of ['required', 'on_demand', 'off']) {
+      const fixture = overview()
+      fixture.workflows = [...fixture.workflows, artifact]
+      fixture.policy.review = { mode, primary_alias: null, fallback_alias: null, required_workflows: ['artifact'] }
+      fixture.workflow_engine_passed = false
+      fixture.routing_check = { status: 'simulated', sampled: 2, selected: 1 }
+      const { overview: view } = mod.normalizeOverview(fixture)
+      const markup = render(React.createElement(mod.OverviewView, { overview: view }))
+      assert.match(markup, /Local smoke failed/)
+      assert.match(markup, /1\/2 sampled aliases accepted/)
+      const table = markup.match(/<table[^>]*aria-label="Workflow catalog"[\s\S]*?<\/table>/)?.[0]
+      const rows = [...table.matchAll(/<tr[\s\S]*?<\/tr>/g)].map(match => match[0])
+      assert.match(rows.find(row => row.includes('Artifact review')), new RegExp(`>${{ required: 'Required', on_demand: 'On demand', off: 'Off' }[mode]}<`))
+      assert.match(rows.find(row => row.includes('Feature')), new RegExp(`>${mode === 'off' ? 'Off' : 'On demand'}<`))
+    }
+  })
+
   test('policy change audit and tracked child outcomes render with bounded evidence', () => {
     const outcomes = [
       { alias: 'fast', tracked: 3, pending: 1, completed: 1, failed: 1, interrupted: 0, never_started: 0 },
@@ -1087,10 +1110,15 @@ if (FOUND) {
     assert.equal(mod.outcomeAllowance(normalized.overview.outcomes[0]), '3 tracked · 1 completed · 1 failed · 1 pending')
     assert.equal(mod.outcomeAllowance(undefined), 'No tracked outcome')
     const over = render(React.createElement(mod.OverviewView, { overview: normalized.overview }))
-    assert.match(over, /Tracked child outcomes/)
-    assert.match(over, /3 tracked · 1 completed · 1 failed · 1 pending/)
-    assert.match(over, /No tracked outcome/)
-    assert.match(over, /not provider success rates/)
+    const table = over.match(/<table[^>]*aria-label="Alias activity"[\s\S]*?<\/table>/)?.[0]
+    assert.ok(table)
+    assert.deepEqual([...table.matchAll(/<th[^>]*>([^<]+)<\/th>/g)].map(match => match[1]),
+      ['Alias', 'Provider / model', 'Status', 'Accepted', 'Outcomes'])
+    assert.match(table, /<td[^>]*white-space:nowrap[^>]*>/)
+    assert.match(table, /title="2 admitted · 3 remaining · rolling 3,600s"[^>]*>2 \/ 5</)
+    assert.match(table, /title="3 tracked · 1 completed · 1 failed · 1 pending"[^>]*>1 done · 1 failed · 1 pending</)
+    assert.match(table, /title="No tracked outcome"[^>]*>—</)
+    assert.match(over, /Accepted counts tasks Orchestra allowed/)
     const audit = render(React.createElement(mod.TimelineView, { overview: normalized.overview }))
     assert.match(audit, /Policy changes \(7\)/)
     for (const line of ['Legacy routing field: off → on', 'Max parallel: 4 → 5', 'Added primary', 'Removed beta',
@@ -1207,7 +1235,7 @@ if (FOUND) {
     const editedHtml = render(React.createElement(mod.SettingsView, {
       state: edited, dispatch: () => {}, saveNow: () => {}, refreshNow: () => {},
     }))
-    assert.match(editedHtml, /<button(?![^>]*\bdisabled=)[^>]*>Save policy<\/button>/)
+    assert.match(editedHtml, /<button[^>]*\bdisabled=[^>]*>Save policy<\/button>/)
 
     const simulator = render(React.createElement(mod.RouteSimulator, {
       revision: 3, currentPolicy: policy({ enabled: false }),
@@ -1223,8 +1251,11 @@ if (FOUND) {
     try {
       const view = mod.normalizeOverview(overview()).overview
       const overviewMarkup = render(React.createElement(mod.OverviewView, { overview: view }))
-      assert.match(overviewMarkup, /Model catalog/)
-      assert.match(overviewMarkup, /Aliases and rolling admissions/)
+      assert.doesNotMatch(overviewMarkup, />Model catalog<|Legacy routing field/)
+      assert.match(overviewMarkup, />Orchestra checks<\/h2>/)
+      assert.match(overviewMarkup, /No live worker or Judge call is made/)
+      assert.match(overviewMarkup, /IQ .*? · Speed /)
+      assert.match(overviewMarkup, />Alias activity<\/h2>/)
       assert.match(overviewMarkup, /qwen-fast/)
       assert.match(overviewMarkup, /approved/)
       assert.match(overviewMarkup, /4\/4 passed/)
