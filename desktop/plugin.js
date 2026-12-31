@@ -51,7 +51,8 @@ const WORKFLOW_CHECKS = Object.freeze({
   "feature": ["requirements_defined", "implementation_complete", "tests_added", "tests_pass"],
   "bugfix": ["defect_reproduced", "root_cause_identified", "regression_test_added", "fix_verified"],
   "refactor": ["baseline_captured", "scope_defined", "tests_pass", "behavior_preserved"],
-  "ship": ["release_notes_ready", "release_checks_pass", "artifact_inventory_verified", "rollback_plan_ready"]
+  "ship": ["release_notes_ready", "release_checks_pass", "artifact_inventory_verified", "rollback_plan_ready"],
+  "artifact": ["review_scope_defined", "artifact_identified", "requirements_checked", "disposition_recorded"]
 })
 const EVIDENCE_FIELDS = Object.freeze(['artifact', 'revision', 'checks', 'approval'])
 const JUDGE_FIELDS = Object.freeze(['artifact', 'revision', 'decision', 'report_digest', 'reviewed_version', 'recorded_by'])
@@ -839,6 +840,13 @@ function sessionParallelDisplay(overview) {
   return String(overview?.delegation?.max_concurrent_children ?? 'Unavailable')
 }
 
+function readRoutingCheck(raw) {
+  if (!isObj(raw) || !['simulated', 'unverified', 'no_routes'].includes(raw.status)
+      || !isInt(raw.sampled, 0, 12) || !isInt(raw.selected, 0, raw.sampled)
+      || (raw.status === 'simulated') !== (raw.sampled > 0)) return null
+  return { status: raw.status, sampled: raw.sampled, selected: raw.selected }
+}
+
 export function normalizeOverview(raw) {
   if (!isObj(raw)) return { ok: false, error: 'Overview response was not a JSON object.' }
   if (raw.ok !== true) return { ok: false, error: safeText(typeof raw.error === 'string' ? raw.error : 'Overview request failed.', 240) }
@@ -873,6 +881,8 @@ export function normalizeOverview(raw) {
   return { ok: true, overview: {
     revision: raw.revision, policy, active, outcomes, admissionsAsOf, events, runs, workflows, auditAvailable,
     activityAvailable: true, activityError: '', modelCatalog: modelInfo, modelCatalogAvailable,
+    ...(typeof raw.workflow_engine_passed === 'boolean' ? { workflowEnginePassed: raw.workflow_engine_passed } : {}),
+    ...(has(raw, 'routing_check') ? { routingCheck: readRoutingCheck(raw.routing_check) } : {}),
     ...delegationReadback(raw.delegation),
   } }
 }
@@ -1331,8 +1341,26 @@ function policyDraft(state, draft) {
   return { ...state, draft, text: dumpPolicy(draft), dirty: dirtyAgainst(state, draft), message: null }
 }
 
+const AUTO_CONTROL_KEYS = ['review', 'provider_guard', 'max_parallel', 'max_brief_bytes']
+
+export function controlAutoPolicy(base, edits, keys) {
+  const candidate = { ...base }
+  for (const key of keys) {
+    if (!AUTO_CONTROL_KEYS.includes(key)) return null
+    if (has(edits, key)) candidate[key] = edits[key]
+    else delete candidate[key]
+  }
+  return coercePolicy(candidate)
+}
+
+function queueControl(state, key) {
+  const pending = (state.controlSavePending ?? []).filter(entry => entry !== key)
+  const changed = !deepEqual(state.draft[key] ?? null, state.overview?.policy[key] ?? null)
+  return { ...state, controlSavePending: changed ? [...pending, key] : pending }
+}
+
 function routingDraftEditable(state) {
-  return Boolean(state.draft && !state.jsonError && !state.refreshing && !state.policyReadFailed
+  return Boolean(state.draft && !state.jsonEditing && !state.jsonError && !state.refreshing && !state.policyReadFailed
     && !state.saving && !state.savedUnverified && !isStale(state))
 }
 
@@ -1425,7 +1453,7 @@ function editAliasTable(state, action) {
   } else if (action.type === 'alias/remove') {
     if (!has(aliases, action.name)) return state
     if (usesJudgeAlias(aliasReview, action.name) || usesJudgeAlias(review, action.name)) {
-      return { ...state, aliasError: 'Change the Workflow Judge selection and use Save policy before removing this alias.' }
+      return { ...state, aliasError: 'Change the Workflow Judge selection and wait for it to save before removing this alias.' }
     }
     delete aliases[action.name]
     roles = Object.fromEntries(Object.entries(roles)
@@ -1541,21 +1569,22 @@ function fromSaved(state, overview, extra = {}) {
     draft: cloneJson(overview.policy), text: dumpPolicy(overview.policy),
     parallelText: String(overview.policy.max_parallel), briefText: String(overview.policy.max_brief_bytes),
     dirty: false, jsonError: '', error: '', savedUnverified: false, policyReadFailed: false, pendingSave: null,
-    providerGuardInput: null,
+    providerGuardInput: null, controlSavePending: [], jsonEditing: false,
     aliasEditor: null, aliasDetails: null, aliasSavePending: false, aliasReview: null,
     aliasDrafts: hasPendingAliasDrafts(state) ? state.aliasDrafts : {},
     aliasAdd: aliasAddPending(state) ? state.aliasAdd : { ...ALIAS_ADD }, aliasError: '', ...extra,
   }
 }
 
-function restoreVerifiedSave(state, overview, residualDraft) {
+function restoreVerifiedSave(state, overview, residualDraft, controlKeys = []) {
   const saved = fromSaved(state, overview, {
     saving: false, message: { kind: 'ok', text: `Saved and verified at revision ${overview.revision}.` },
   })
   const residual = residualDraft ? coercePolicy(residualDraft) : null
   if (!residual) return saved
   return { ...saved, draft: residual, text: dumpPolicy(residual), dirty: dirtyAgainst(saved, residual),
-    parallelText: state.parallelText, briefText: state.briefText, providerGuardInput: state.providerGuardInput }
+    parallelText: state.parallelText, briefText: state.briefText, providerGuardInput: state.providerGuardInput,
+    controlSavePending: (state.controlSavePending ?? []).filter(key => !controlKeys.includes(key)) }
 }
 
 function samePolicyRevision(left, right) {
@@ -1645,7 +1674,7 @@ function reducePanel(state, action) {
       const entry = normalizeCatalogMetadata(action.entry)
       if (!entry) return state
       const catalog = { ...(state.overview.modelCatalog || {}), [action.key]: entry }
-      const draft = applyPolicyMetadata(state.draft, catalog)
+      const draft = state.jsonEditing ? state.draft : applyPolicyMetadata(state.draft, catalog)
       if (draft === state.draft && state.overview.modelCatalogAvailable && deepEqual(catalog, state.overview.modelCatalog)) return state
       const overview = { ...state.overview, modelCatalog: catalog, modelCatalogAvailable: true }
       if (draft === state.draft) return { ...state, overview }
@@ -1671,7 +1700,9 @@ function reducePanel(state, action) {
       if (state.savedUnverified) {
         const target = state.pendingSave
         if (target && overview.revision === target.revision && policyEqual(overview.policy, target.policy)) {
-          return restoreVerifiedSave(state, overview, target.aliasOnly ? aliasResidualDraft(state.draft, overview.policy) : null)
+          const residual = target.aliasOnly ? aliasResidualDraft(state.draft, overview.policy)
+            : target.controlKeys?.length ? controlAutoPolicy(state.draft, overview.policy, target.controlKeys) : null
+          return restoreVerifiedSave(state, overview, residual, target.controlKeys)
         }
         return {
           ...state, status: 'ready', refreshing: false, error: '', policyReadFailed: false,
@@ -1758,10 +1789,15 @@ function reducePanel(state, action) {
       else draft.provider_guard = { ...input, limit: input.limit_enabled
         ? Number(input.limit) : (state.draft.provider_guard?.limit ?? 1) }
       if (!input.limit_enabled) input.limit = String(draft.provider_guard?.limit ?? 1)
-      return policyDraft(next, draft)
+      const edited = policyDraft(next, draft)
+      return action.autosave && toggle ? queueControl(edited, 'provider_guard') : edited
+    }
+    case 'draft/control-commit': {
+      if (!routingDraftEditable(state) || !AUTO_CONTROL_KEYS.includes(action.key)) return state
+      return queueControl(state, action.key)
     }
     case 'draft/number': {
-      if (!state.draft || state.saving || state.savedUnverified) return state
+      if (!state.draft || state.jsonEditing || state.saving || state.savedUnverified) return state
       if (action.key === 'max_parallel' && usesHermesParallel(state.overview)) return state
       const text = String(action.text)
       const next = { ...state, [action.key === 'max_parallel' ? 'parallelText' : 'briefText']: text, message: null }
@@ -1814,7 +1850,8 @@ function reducePanel(state, action) {
       if (!review) return state
       const draft = { ...state.draft, review }
       if (deepEqual(review, REVIEW_DEFAULTS)) delete draft.review
-      return policyDraft(state, draft)
+      const edited = policyDraft(state, draft)
+      return action.autosave ? queueControl(edited, 'review') : edited
     }
     case 'draft/alias': {
       if (!routingDraftEditable(state) || state.aliasEditor || !action.name || !has(state.draft.aliases, action.name)) return state
@@ -1829,9 +1866,10 @@ function reducePanel(state, action) {
       return { ...state, draft, text: dumpPolicy(draft), dirty: dirtyAgainst(state, draft), jsonError: '', message: null }
     }
     case 'draft/json': {
-      if (state.saving || state.savedUnverified || state.aliasEditor) return state
+      if (state.saving || state.savedUnverified || state.aliasEditor || state.aliasSavePending
+          || state.controlSavePending?.length) return state
       const text = String(action.text)
-      const base = { ...state, text, message: null }
+      const base = { ...state, text, jsonEditing: true, message: null }
       if (!state.overview) return base
       let parsed
       try {
@@ -1869,7 +1907,7 @@ function reducePanel(state, action) {
             state.overview?.modelCatalogAvailable ? state.overview.modelCatalog : null, action.delegation ?? state.overview?.delegation)
         if (!overview) return state
       }
-      return restoreVerifiedSave(state, overview, action.residualDraft)
+      return restoreVerifiedSave(state, overview, action.residualDraft, action.controlKeys)
     }
     case 'save/unverified':
     case 'save/ambiguous': {
@@ -1878,6 +1916,7 @@ function reducePanel(state, action) {
         revision: action.revision ?? state.baseRevision + 1, policy: cloneJson(policy),
         acknowledged: action.type === 'save/unverified',
         ...(action.aliasOnly ? { aliasOnly: true } : {}),
+        ...(action.controlKeys?.length ? { controlKeys: action.controlKeys } : {}),
       } : null
       let overview = action.overview
       if (!overview && isObj(action.readback)) {
@@ -1896,7 +1935,7 @@ function reducePanel(state, action) {
       }
     }
     case 'save/fail':
-      return { ...state, saving: false, savedUnverified: false, aliasSavePending: false, pendingSave: null,
+      return { ...state, saving: false, savedUnverified: false, aliasSavePending: false, controlSavePending: [], pendingSave: null,
         message: { kind: 'error', text: action.error } }
     default:
       return state
@@ -1934,15 +1973,22 @@ export function admissionAllowance(row, alias) {
     : `${row.used.toLocaleString('en-US')} admitted · no admission ceiling · ${window}`
 }
 
-export function outcomeAllowance(row) {
-  if (!row || !row.tracked) return 'No tracked outcome'
-  const parts = [`${row.tracked.toLocaleString('en-US')} tracked`]
-  for (const [field, label] of [['completed', 'completed'], ['failed', 'failed'], ['interrupted', 'interrupted'],
-    ['never_started', 'never started'], ['pending', 'pending']]) {
+export function outcomeAllowance(row, compact = false) {
+  if (!row || !row.tracked) return compact ? '—' : 'No tracked outcome'
+  const parts = compact ? [] : [`${row.tracked.toLocaleString('en-US')} tracked`]
+  for (const [field, label] of [['completed', compact ? 'done' : 'completed'], ['failed', 'failed'], ['interrupted', 'interrupted'],
+    ['never_started', compact ? 'not started' : 'never started'], ['pending', 'pending']]) {
     if (row[field]) parts.push(`${row[field].toLocaleString('en-US')} ${label}`)
   }
   return parts.join(' · ')
 }
+
+const OVERVIEW_CELL = { ...S.td, padding: '4px 8px', verticalAlign: 'middle', whiteSpace: 'nowrap', overflowWrap: 'normal' }
+const OVERVIEW_LINE = { display: 'block', overflow: 'hidden', textOverflow: 'ellipsis' }
+const OVERVIEW_COUNT = { textAlign: 'right', fontVariantNumeric: 'tabular-nums' }
+const OVERVIEW_COLUMNS = [
+  ['Alias', '15%'], ['Provider / model', 'auto'], ['Status', '96px'], ['Accepted', '120px'], ['Outcomes', '210px'],
+]
 
 const POLICY_ALIAS_FIELDS = Object.freeze([
   ['provider', 'Provider'], ['model', 'Model'], ['vision', 'Vision'],
@@ -2627,7 +2673,45 @@ function WorkflowQueue({ queue, edit, search, openRun, workflowDetail, runDetail
   })
 }
 
-export function OverviewView({ overview, providerHealth, openTimeline, openRunTimeline, workflowDetail, openRun, reloadRun, closeRun, recordCheck, operatorActions, workflowQueue }) {
+function workflowJudgeMode(policy, workflow) {
+  const review = policy.review ?? REVIEW_DEFAULTS
+  return review.mode === 'required' && !review.required_workflows.includes(workflow) ? 'on_demand' : review.mode
+}
+
+function OrchestraChecks({ overview, providerHealth, policyReadFailed }) {
+  const { policy, revision } = overview
+  const guard = policy.provider_guard
+  const currentHealth = providerHealth?.revision === revision && providerHealth?.provider === guard?.provider ? providerHealth : null
+  const activityRead = !policyReadFailed && overview.activityAvailable !== false
+  const route = activityRead ? overview.routingCheck : null
+  const catalogComplete = activityRead && Object.keys(WORKFLOW_CHECKS).every(id => overview.workflows.some(workflow => workflow.id === id))
+  const lifecycle = activityRead ? overview.workflowEnginePassed : undefined
+  const outcomes = activityRead ? (overview.outcomes ?? []) : []
+  const rows = [
+    ['Policy API', policyReadFailed ? 'bad' : 'ok', policyReadFailed ? 'Read failed · cached policy' : `Read revision r${revision}`],
+    ['Route simulation', route?.status === 'simulated' && route.selected === route.sampled ? 'ok' : 'warn',
+      route?.status === 'simulated' ? `${route.selected}/${route.sampled} sampled aliases accepted`
+        : route?.status === 'no_routes' ? 'No enabled worker aliases' : 'Not verified'],
+    ['Hermes worker slots', overview.delegation?.session_slots ? 'ok' : 'neutral',
+      overview.delegation?.session_slots ? 'Supported' : 'Not verified'],
+    ['Local provider', !guard?.check_availability ? 'neutral' : currentHealth?.status === 'offline' ? 'bad' : currentHealth?.status === 'online' ? 'ok' : 'warn',
+      !guard?.check_availability ? 'Availability check off' : currentHealth?.status === 'online' ? 'Online' : currentHealth?.status === 'offline' ? 'Offline' : 'Reachability unverified'],
+    ['Workflow API', catalogComplete ? 'ok' : 'warn', catalogComplete ? 'Catalog verified' : 'Catalog incomplete or unavailable'],
+    ['Workflow engine', lifecycle === true ? 'ok' : lifecycle === false ? 'bad' : 'neutral',
+      lifecycle === true ? 'Local smoke passed' : lifecycle === false ? 'Local smoke failed' : 'Not checked'],
+    ['Workflow Judge', 'neutral', `${REVIEW_MODES[policy.review?.mode ?? 'off']} · no live test`],
+    ['Worker results', outcomes.some(row => row.failed || row.interrupted || row.never_started) ? 'warn' : 'neutral',
+      !activityRead ? 'Activity unavailable' : outcomes.length ? 'Historical outcomes recorded' : 'No recorded outcomes'],
+  ]
+  return jsx(Section, { title: 'Orchestra checks',
+    note: 'Profile checks, not current-chat routing status. No live worker or Judge call is made.',
+    children: jsx('div', { style: S.grid, children: rows.map(([label, tone, detail]) => jsxs('div', { style: { display: 'grid', gap: '4px', justifyItems: 'start' }, children: [
+      jsx('span', { style: S.muted, children: label }), jsx(Badge, { tone, children: detail }),
+    ] }, label)) }),
+  })
+}
+
+export function OverviewView({ overview, providerHealth, policyReadFailed, openTimeline, openRunTimeline, workflowDetail, openRun, reloadRun, closeRun, recordCheck, operatorActions, workflowQueue }) {
   const policy = overview.policy
   const activityAvailable = overview.activityAvailable !== false
   const admissions = new Map(activityAvailable ? overview.active.map((row) => [row.alias, row]) : [])
@@ -2642,11 +2726,18 @@ export function OverviewView({ overview, providerHealth, openTimeline, openRunTi
   const activitySections = activityAvailable ? [
     jsx(Section, {
       title: 'Workflow catalog',
-      note: 'Checks are recorded by the operator; model reports are not verification. Release readiness never commits, pushes, or deploys.',
-      children: overview.workflows.length ? jsx('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' }, children: overview.workflows.map((workflow) => jsxs('div', { style: { ...S.row, alignItems: 'flex-start' }, children: [
-        jsx('span', { style: { ...S.mono, fontWeight: 600, minWidth: '90px' }, children: workflow.id }),
-        jsx('span', { style: { ...S.muted, overflowWrap: 'anywhere' }, children: workflow.checks.join(' · ') }),
-      ] }, workflow.id)) }) : jsx('p', { style: S.muted, children: 'Workflow catalog is not loaded yet.' }),
+      note: 'Judge badges reflect saved policy, not a chat override or a recorded verdict. Plan review is separate.',
+      children: overview.workflows.length ? jsxs('table', { 'aria-label': 'Workflow catalog', style: S.table, children: [
+        jsx('thead', { children: jsx('tr', { children: ['Workflow', 'Judge mode', 'Checks'].map(label => jsx('th', { scope: 'col', style: S.th, children: label }, label)) }) }),
+        jsx('tbody', { children: overview.workflows.map(workflow => {
+          const mode = workflowJudgeMode(policy, workflow.id)
+          return jsxs('tr', { children: [
+            jsx('th', { scope: 'row', style: { ...S.td, textAlign: 'left' }, children: workflow.title }),
+            jsx('td', { style: { ...S.td, whiteSpace: 'nowrap' }, children: jsx(Badge, { tone: { required: 'warn', on_demand: 'ok', off: 'neutral' }[mode], children: REVIEW_MODES[mode] }) }),
+            jsx('td', { style: { ...S.td, ...S.muted }, children: workflow.checks.join(' · ') }),
+          ] }, workflow.id)
+        }) }),
+      ] }) : jsx('p', { style: S.muted, children: 'Workflow catalog is not loaded yet.' }),
     }),
     jsx(Section, {
       title: `Workflow runs (${overview.runs.length})`,
@@ -2704,48 +2795,48 @@ export function OverviewView({ overview, providerHealth, openTimeline, openRunTi
   ]
   return jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '12px' }, children: [
     jsxs('div', { style: S.grid, children: [
-      jsx(Metric, { label: 'Legacy routing field', value: policy.enabled ? 'on' : 'off' }),
       jsx(Metric, { label: 'Server revision', value: `r${overview.revision}` }),
       jsx(Metric, { label: TASK_CAP_LABEL, value: usesHermesParallel(overview) ? sessionParallelDisplay(overview) : String(policy.max_parallel) }),
       jsx(Metric, { label: 'Max brief', value: `${policy.max_brief_bytes.toLocaleString()} bytes` }),
     ] }),
+    jsx(OrchestraChecks, { overview, providerHealth, policyReadFailed }),
     jsx(Section, {
-      title: 'Model catalog',
-      note: 'The main model chooses one alias per delegation task from this list, weighing each description with its IQ and speed numbers. Manual role chains are not required.',
-      children: aliasEntries.length ? jsx('ol', { style: { margin: 0, paddingInlineStart: '22px', display: 'grid', gap: '6px' }, children: aliasEntries.map(([name, alias]) => jsxs('li', { children: [
-        jsxs('div', { style: S.row, children: [
-          jsx('code', { style: S.mono, fontWeight: 600, children: name }),
-          jsx('span', { style: { ...S.muted, overflowWrap: 'anywhere' }, children: `${alias.provider}/${alias.model}` }),
-          jsx('span', { style: S.muted, children: `IQ ${ratingLabel(alias, 'intelligence')} · speed ${ratingLabel(alias, 'speed')}` }),
-        ] }),
-        jsx('p', { style: { ...S.muted, margin: '2px 0 0' }, children: alias.description || 'No description yet.' }),
-      ] }, name)) }) : jsx('p', { style: S.muted, children: 'No aliases configured. Add aliases and descriptions in Settings.' }),
-    }),
-    jsx(Section, {
-      title: 'Aliases and rolling admissions',
+      title: 'Alias activity',
       note: activityAvailable
-        ? `Recovery times are based on this snapshot${overview.admissionsAsOf == null ? '' : ` (${when(overview.admissionsAsOf)})`}, assume no new admissions, and reflect local policy, not provider availability. Tracked child outcomes count only instrumented bound starts retained in the audit ring; pending means no result was recorded. They are not provider success rates.`
-        : 'Activity is unavailable; admission counts and child outcomes are not shown.',
-      children: aliasEntries.length ? jsx('div', { style: { overflowX: 'auto' }, children: jsxs('table', { style: S.table, children: [
-        jsx('thead', { children: jsx('tr', { children: ['Alias', 'Provider / model', 'Status', 'Capabilities', 'Admissions', 'Tracked child outcomes'].map((name) => jsx('th', { style: S.th, children: name }, name)) }) }),
-        jsx('tbody', { children: aliasEntries.map(([name, alias]) => {
+        ? 'Accepted counts tasks Orchestra allowed in each rolling window. Outcomes show recorded worker results.'
+        : 'Activity unavailable; task counts and outcomes are not shown.',
+      children: aliasEntries.length ? jsx('div', { style: { overflowX: 'auto' }, children: jsxs('table', { 'aria-label': 'Alias activity', style: { ...S.table, tableLayout: 'fixed', minWidth: '620px' }, children: [
+        jsx('colgroup', { children: OVERVIEW_COLUMNS.map(([label, width]) => jsx('col', { style: { width } }, label)) }),
+        jsx('thead', { children: jsx('tr', { children: OVERVIEW_COLUMNS.map(([label]) => jsx('th', { scope: 'col', style: { ...S.th, whiteSpace: 'nowrap', ...(label === 'Accepted' && OVERVIEW_COUNT) }, children: label }, label)) }) }),
+        ...aliasEntries.map(([name, alias]) => {
           const admission = admissions.get(name)
           const window = admissionAllowance(admission, alias)
-          const exhausted = alias.request_limit > 0 && admission?.used >= alias.request_limit
-          const reopens = exhausted && when(admission.reopensAt)
-          return jsxs('tr', { children: [
-            jsx('td', { style: { ...S.td, fontWeight: 600 }, children: name }),
-            jsx('td', { style: { ...S.td, ...S.mono }, children: `${alias.provider} · ${alias.model}` }),
-            jsx('td', { style: S.td, children: providerOffline(overview, providerHealth, alias)
+          const hasCount = Number.isSafeInteger(admission?.used)
+          const exhausted = hasCount && alias.request_limit > 0 && admission.used >= alias.request_limit
+          const reopens = exhausted ? when(admission.reopensAt) : ''
+          const snapshot = overview.admissionsAsOf == null ? '' : ` (${when(overview.admissionsAsOf)})`
+          const recovery = reopens
+            ? ` · Headroom reopens ${reopens}. This snapshot${snapshot} assumes no new tasks and is not a provider availability check.`
+            : exhausted ? ' · Headroom recovery time unavailable' : ''
+          const accepted = !hasCount ? '—' : [admission.used, ...(alias.request_limit ? [alias.request_limit] : [])]
+            .map(count => count.toLocaleString('en-US')).join(' / ') + (exhausted ? ' · Full' : '')
+          const binding = `${alias.provider} · ${alias.model}`
+          const outcome = outcomes.get(name)
+          const metadata = [`IQ ${ratingLabel(alias, 'intelligence')}`, `Speed ${ratingLabel(alias, 'speed')}`, alias.description].filter(Boolean).join(' · ')
+          return jsxs('tbody', { children: [jsxs('tr', { children: [
+            jsx('td', { style: { ...OVERVIEW_CELL, fontWeight: 600 }, children: jsx('span', { style: OVERVIEW_LINE, title: name, children: name }) }),
+            jsx('td', { style: { ...OVERVIEW_CELL, ...S.mono }, children: jsx('span', { style: OVERVIEW_LINE, title: binding, children: binding }) }),
+            jsx('td', { style: OVERVIEW_CELL, children: providerOffline(overview, providerHealth, alias)
               ? jsx('span', { style: S.muted, children: 'Offline' }) : jsx(Badge, { tone: aliasTone(alias), children: aliasStatus(alias) }) }),
-            jsx('td', { style: S.td, children: [alias.vision ? 'vision' : 'text', `${alias.context_tokens.toLocaleString()} ctx`, alias.reasoning_effort || 'inherited effort'].join(' · ') }),
-            jsxs('td', { style: { ...S.td, fontVariantNumeric: 'tabular-nums' }, children: [window,
-              exhausted ? jsx('div', { style: S.muted, children: reopens
-                ? `Headroom reopens ${reopens}` : 'Headroom recovery time unavailable' }) : null,
-            ] }),
-            jsx('td', { style: { ...S.td, fontVariantNumeric: 'tabular-nums' }, children: outcomeAllowance(outcomes.get(name)) }),
+            jsx('td', { style: { ...OVERVIEW_CELL, ...OVERVIEW_COUNT }, children:
+              jsx('span', { style: OVERVIEW_LINE, title: window + recovery, children: accepted }) }),
+            jsx('td', { style: { ...OVERVIEW_CELL, fontVariantNumeric: 'tabular-nums' }, children:
+              jsx('span', { style: OVERVIEW_LINE, title: activityAvailable ? outcomeAllowance(outcome) : 'Outcome data unavailable', children: outcomeAllowance(outcome, true) }) }),
+          ] }), jsx('tr', { children: jsx('td', { colSpan: OVERVIEW_COLUMNS.length,
+            style: { ...S.muted, ...OVERVIEW_CELL, fontSize: '11px', paddingTop: '1px' },
+            children: jsx('span', { style: OVERVIEW_LINE, title: metadata, children: metadata }) }) }),
           ] }, name)
-        }) }),
+        }),
       ] }) }) : jsx('p', { style: S.muted, children: 'No aliases configured. Add aliases and descriptions in Settings.' }),
     }),
     ...activitySections,
@@ -3888,7 +3979,7 @@ function AliasSetup({ state, dispatch, ctx, saveProjectsNow }) {
 function WorkflowJudgeSettings({ policy, dispatch, locked }) {
   if (!policy) return null
   const review = { ...REVIEW_DEFAULTS, ...policy.review }
-  const set = (field, value) => dispatch({ type: 'draft/review', field, value })
+  const set = (field, value) => dispatch({ type: 'draft/review', field, value, autosave: true })
   const option = (value, label, disabled = false) => jsx('option', { value, disabled, style: S.option, children: label }, value)
   const select = (label, field, choices) => jsxs('label', { style: { display: 'grid', gap: '4px', minWidth: 0 }, children: [
     jsx('span', { style: S.muted, children: label }),
@@ -3914,10 +4005,12 @@ function WorkflowJudgeSettings({ policy, dispatch, locked }) {
           jsx('input', { type: 'checkbox', checked: review.required_workflows.includes(workflow), disabled: locked,
             onChange: (event) => set('required_workflows', Object.keys(WORKFLOW_CHECKS).filter((name) =>
               name === workflow ? event.target.checked : review.required_workflows.includes(name))) }),
-          workflow[0].toUpperCase() + workflow.slice(1),
+          workflow === 'artifact' ? 'Artifact review' : workflow[0].toUpperCase() + workflow.slice(1),
         ] }, workflow)),
       ] }) : null,
       jsx('p', { style: { ...S.muted, margin: 0 }, children: 'On demand: review runs only when requested. Required: selected workflows need a Judge pass before approval or completion; other workflows stay on demand. A pass does not replace your approval.' }),
+      review.mode === 'required' && !review.required_workflows.length
+        ? jsx('p', { style: S.error, role: 'alert', children: 'Select at least one workflow to save Required mode.' }) : null,
       jsx('p', { style: { ...S.muted, margin: 0 }, children: 'If neither Judge alias is available, Orchestra tries the owning chat’s main model if it can verify that route.' }),
     ] }),
   })
@@ -3930,23 +4023,30 @@ function SettingsDisclosure({ label, children }) {
   ] })
 }
 
+function commitControlProps(dispatch, key) {
+  return {
+    onBlur: () => dispatch({ type: 'draft/control-commit', key }),
+    onKeyDown: (event) => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur() } },
+  }
+}
+
 function ProviderGuardSettings({ state, dispatch }) {
   const supported = state.providerHealth?.supported
   const input = providerGuardInput(state)
   const error = providerGuardProblem(input)
-  if (supported !== true) return jsx(Section, { title: 'Provider guard', children: jsxs('div', { style: { display: 'grid', gap: '8px' }, children: [
+  if (supported !== true) return jsx(Section, { title: 'Local Provider Guard', children: jsxs('div', { style: { display: 'grid', gap: '8px' }, children: [
     jsx('p', { style: S.muted, children: supported === false
       ? 'Provider guard is not supported by this Hermes configuration.' : 'Provider guard support could not be verified.' }),
     error ? jsx('p', { id: 'orchestra-provider-guard-error', role: 'alert', style: S.error, children: error }) : null,
   ] }) })
   const disabled = !routingDraftEditable(state)
-  const edit = (field, value) => dispatch({ type: 'draft/provider-guard', field, value })
+  const edit = (field, value) => dispatch({ type: 'draft/provider-guard', field, value, autosave: true })
   const control = { ...S.row, gap: '6px' }
   const checkbox = (label, key) => jsxs('label', { style: control, children: [
     jsx('input', { type: 'checkbox', 'aria-label': label, checked: input[key], disabled,
       style: { margin: 0 }, onChange: (event) => edit(key, event.target.checked) }), label,
   ] })
-  return jsx(Section, { title: 'Provider guard',
+  return jsx(Section, { title: 'Local Provider Guard',
     note: 'Use the configured Hermes provider ID. The provider limit is separate from alias limits and the Hermes session total.',
     children: jsxs('div', { style: { display: 'grid', gap: '8px', minWidth: 0 }, children: [
       jsxs('div', { style: { ...S.row, columnGap: '12px', minWidth: 0, fontSize: '12px' }, children: [
@@ -3954,6 +4054,7 @@ function ProviderGuardSettings({ state, dispatch }) {
           style: { ...S.input, width: 'min(100%, 8rem)', boxSizing: 'border-box' }, placeholder: 'custom:local',
           value: input.provider, disabled, maxLength: 129, spellCheck: false, autoComplete: 'off',
           'aria-describedby': error ? 'orchestra-provider-guard-error' : undefined,
+          ...commitControlProps(dispatch, 'provider_guard'),
           onChange: (event) => edit('provider', event.target.value) })] }),
         jsxs('div', { style: { ...S.row, columnGap: '12px', minWidth: 0 }, role: 'group', 'aria-label': 'Provider limits', children: [
           checkbox('Check availability', 'check_availability'), checkbox('Limit distinct models', 'limit_enabled'),
@@ -3961,6 +4062,7 @@ function ProviderGuardSettings({ state, dispatch }) {
             'aria-label': 'Provider model limit', style: { ...S.input, width: '7ch', boxSizing: 'content-box' },
             value: input.limit, disabled: disabled || !input.limit_enabled,
             'aria-describedby': error ? 'orchestra-provider-guard-error' : undefined,
+            ...commitControlProps(dispatch, 'provider_guard'),
             onChange: (event) => edit('limit', event.target.value) })] }),
         ] }),
       ] }),
@@ -3974,9 +4076,10 @@ export function SettingsView({ state, dispatch, saveNow, refreshNow, ctx, savePr
   const nums = numberProblem(state)
   const jsonFresh = !state.jsonError
   const guardProblem = providerGuardProblem(providerGuardInput(state))
-  const saveDisabled = !canSave(state)
+  const saveDisabled = !state.jsonEditing || !canSave(state)
   const locked = state.saving || state.savedUnverified
-  const canDiscard = hasDraftEdits(state) && !state.saving && !state.refreshing
+  const structuredLocked = !routingDraftEditable(state)
+  const canDiscard = (hasDraftEdits(state) || state.jsonEditing) && !state.saving && !state.refreshing
     && (!state.savedUnverified || state.pendingSave?.conflict)
   const draftStatus = !stale && !locked && hasDraftEdits(state)
   const savedStatus = settingsStatus(state)
@@ -4006,7 +4109,7 @@ export function SettingsView({ state, dispatch, saveNow, refreshNow, ctx, savePr
               jsx('output', { 'aria-label': TASK_CAP_LABEL, 'aria-describedby': 'orchestra-task-cap-help', style: S.mono, children: sessionParallelDisplay(committed) }),
             ] }) : jsxs('label', { style: S.row, children: [
               jsx('span', { style: { color: T.muted }, children: TASK_CAP_LABEL }),
-              jsx('input', { type: 'number', min: 1, max: 12, step: 1, style: S.input, disabled: !policy || !jsonFresh || locked, value: state.parallelText, 'aria-describedby': savedParallel ? 'orchestra-task-cap-help orchestra-committed-max-parallel' : 'orchestra-task-cap-help', onChange: (event) => dispatch({ type: 'draft/number', key: 'max_parallel', text: event.target.value }) }),
+              jsx('input', { type: 'number', min: 1, max: 12, step: 1, style: S.input, disabled: structuredLocked, value: state.parallelText, 'aria-describedby': savedParallel ? 'orchestra-task-cap-help orchestra-committed-max-parallel' : 'orchestra-task-cap-help', ...commitControlProps(dispatch, 'max_parallel'), onChange: (event) => dispatch({ type: 'draft/number', key: 'max_parallel', text: event.target.value }) }),
             ] }),
             jsx('div', { style: { ...SETTINGS_LINE, height: '18px' }, children: savedParallel
               ? jsx('span', { id: 'orchestra-committed-max-parallel', children: `Saved: ${committed.policy.max_parallel} (revision ${committed.revision})` }) : null }),
@@ -4014,7 +4117,7 @@ export function SettingsView({ state, dispatch, saveNow, refreshNow, ctx, savePr
           jsxs('div', { children: [
             jsxs('label', { style: S.row, children: [
               jsx('span', { style: { color: T.muted }, children: 'Max brief bytes' }),
-              jsx('input', { type: 'number', min: 1024, max: 64000, step: 1, style: S.input, disabled: !policy || !jsonFresh || locked, value: state.briefText, 'aria-describedby': savedBrief ? 'orchestra-committed-max-brief' : undefined, onChange: (event) => dispatch({ type: 'draft/number', key: 'max_brief_bytes', text: event.target.value }) }),
+              jsx('input', { type: 'number', min: 1024, max: 64000, step: 1, style: S.input, disabled: structuredLocked, value: state.briefText, 'aria-describedby': savedBrief ? 'orchestra-committed-max-brief' : undefined, ...commitControlProps(dispatch, 'max_brief_bytes'), onChange: (event) => dispatch({ type: 'draft/number', key: 'max_brief_bytes', text: event.target.value }) }),
             ] }),
             jsx('div', { style: { ...SETTINGS_LINE, height: '18px' }, children: savedBrief
               ? jsx('span', { id: 'orchestra-committed-max-brief', children: `Saved: ${committed.policy.max_brief_bytes} (revision ${committed.revision})` }) : null }),
@@ -4052,12 +4155,13 @@ export function SettingsView({ state, dispatch, saveNow, refreshNow, ctx, savePr
     // Routine saves change text and availability, not the vertical structure.
     jsx(Section, {
       title: 'Review and save',
-      note: 'Alias table values save automatically when you finish editing them. Use Save policy for the Workflow Judge and other draft settings. The displayed revision protects against stale overwrites.',
+      note: 'Structured settings save automatically. Save or discard a JSON edit before returning to those controls.',
       children: jsxs('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' }, children: [
         jsxs('details', { children: [jsx('summary', { children: 'Full policy JSON' }), jsx('textarea', {
-          'aria-label': 'Full policy JSON', spellCheck: false, style: S.textarea, value: state.text, readOnly: locked || Boolean(state.aliasEditor),
+          'aria-label': 'Full policy JSON', spellCheck: false, style: S.textarea, value: state.text, readOnly: locked || Boolean(state.aliasEditor || state.aliasSavePending || state.controlSavePending?.length),
           onChange: (event) => dispatch({ type: 'draft/json', text: event.target.value }),
-        })] }),
+        }), jsx('button', { type: 'button', style: S.btn(true), disabled: saveDisabled, onClick: saveNow,
+          children: state.saving && state.jsonEditing ? 'Saving…' : 'Save policy' })] }),
         state.jsonError ? jsx('p', { style: S.error, children: state.jsonError }) : null,
         jsx(SettingsDisclosure, { label: 'Review draft changes', children: changes && (changes.controls.length || changes.aliases.length || changes.roles.length)
           ? jsx(PolicyChangeSummary, { summary: changes })
@@ -4070,9 +4174,6 @@ export function SettingsView({ state, dispatch, saveNow, refreshNow, ctx, savePr
             jsx('button', { type: 'button', style: S.btn(false), disabled: !policy || Boolean(state.jsonError) || locked, onClick: () => dispatch({ type: 'draft/format' }), children: 'Format' }),
             jsx('button', { type: 'button', style: S.btn(false), disabled: !canDiscard, onClick: () => dispatch({ type: 'draft/discard' }), children: 'Discard draft' }),
           ] }),
-          jsx('button', { type: 'button', style: S.btn(true), disabled: saveDisabled, onClick: saveNow,
-            'aria-describedby': guardProblem ? 'orchestra-provider-guard-save-error' : undefined,
-            children: state.saving ? 'Saving…' : 'Save policy' }),
         ] }),
         jsx(DisabledPolicyDownload, { state }),
       ] }),
@@ -4326,16 +4427,19 @@ export function OrchestraPanel({ ctx }) {
     else await sync()
   }
 
-  async function save({ aliasOnly = false } = {}) {
+  async function save({ aliasOnly = false, controlKeys = [] } = {}) {
     const current = stateRef.current
-    if (savingGuard.current || !canSave(current, aliasOnly)) return
-    const requested = aliasOnly ? aliasAutoPolicy(current.overview.policy, current.draft, current.aliasReview) : current.draft
+    const auto = aliasOnly || controlKeys.length > 0
+    if (savingGuard.current || !canSave(current, auto) || (auto ? current.jsonEditing : !current.jsonEditing)) return
+    if (auto && policyProblem(current.draft)) return
+    const requested = aliasOnly ? aliasAutoPolicy(current.overview.policy, current.draft, current.aliasReview)
+      : auto ? controlAutoPolicy(current.overview.policy, current.draft, controlKeys) : current.draft
     if (!requested) return
     savingGuard.current = true
     seq.current += 1 // Invalidate any outstanding refresh before saving.
     dispatch({ type: 'save/start' })
     let draft = requested
-    if (ctx && current.overview?.modelCatalogAvailable) {
+    if ((!auto || aliasOnly) && ctx && current.overview?.modelCatalogAvailable) {
       const known = current.overview.modelCatalog || {}
       const enriched = await enrichPolicyMetadata(ctx, draft, known, current.overview.policy)
       if (!alive.current) { savingGuard.current = false; return }
@@ -4350,7 +4454,9 @@ export function OrchestraPanel({ ctx }) {
     if (result.ok) {
       dispatch({
         type: 'save/ok', revision: result.revision, policy: result.policy, delegation: result.delegation,
-        residualDraft: aliasOnly ? aliasResidualDraft(current.draft, result.policy) : null,
+        residualDraft: aliasOnly ? aliasResidualDraft(current.draft, result.policy)
+          : auto ? controlAutoPolicy(current.draft, result.policy, controlKeys) : null,
+        controlKeys,
         activityError: 'Activity has not been reloaded since the policy was saved.',
       })
       void refreshActivity()
@@ -4359,12 +4465,12 @@ export function OrchestraPanel({ ctx }) {
       const overview = result.readback
         ? policyOnlyOverview(result.readback.revision, result.readback.policy, 'Activity is unavailable.', null, result.readback.delegation ?? current.overview.delegation)
         : null
-      dispatch({ type: 'save/unverified', revision: result.revision, policy: result.policy, overview, error: result.error, aliasOnly })
+      dispatch({ type: 'save/unverified', revision: result.revision, policy: result.policy, overview, error: result.error, aliasOnly, controlKeys })
       // Replace any activity read invalidated by Save, including an archive refresh.
       // A snapshot can update Timeline but cannot verify the policy write.
       void refreshActivity()
     } else if (result.ambiguous) {
-      dispatch({ type: 'save/ambiguous', policy: result.policy, error: result.error, aliasOnly })
+      dispatch({ type: 'save/ambiguous', policy: result.policy, error: result.error, aliasOnly, controlKeys })
       await reconcilePolicy()
     } else {
       dispatch({ type: 'save/fail', error: result.error })
@@ -4408,8 +4514,14 @@ export function OrchestraPanel({ ctx }) {
 
   useEffect(() => {
     const current = stateRef.current
-    if (!current.aliasSavePending || !canSave(current, true)) return
-    void save({ aliasOnly: true })
+    if (!canSave(current, true) || current.jsonEditing) return
+    if (current.aliasSavePending) {
+      void save({ aliasOnly: true })
+      return
+    }
+    const controlKeys = (current.controlSavePending ?? []).filter(key =>
+      key !== 'provider_guard' || !providerGuardProblem(providerGuardInput(current)))
+    if (controlKeys.length) void save({ controlKeys })
   }, [state])
 
   const policyRevision = state.overview?.revision
@@ -4513,6 +4625,7 @@ export function OrchestraPanel({ ctx }) {
       }),
     ] })
     else body = jsx(OverviewView, { overview: state.overview,
+      policyReadFailed: state.policyReadFailed,
       providerHealth: state.savedUnverified || state.policyReadFailed ? null : state.providerHealth,
       openTimeline: () => activateTab('timeline'),
       workflowDetail: state.workflowDetail, openRun: openRunFromList, reloadRun, closeRun, recordCheck, openRunTimeline,

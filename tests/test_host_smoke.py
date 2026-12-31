@@ -393,7 +393,8 @@ class HostSmoke(unittest.TestCase):
                 workflow_file = copy / "engine" / "workflow.py"
                 valid = workflow_file.read_text(encoding="utf-8")
                 with TestClient(with_hosted_admission(app, True)) as client:
-                    self.assertEqual(200, client.get("/overview").status_code)
+                    original = client.get("/overview")
+                    self.assertEqual(200, original.status_code)
 
                     # Same-size, same-mtime edit with a warm .pyc: the loader must
                     # compile source rather than trust the timestamp/size cache.
@@ -418,7 +419,8 @@ class HostSmoke(unittest.TestCase):
                     workflow_file.write_text(valid, encoding="utf-8")
                     repaired = client.get("/overview")
                     self.assertEqual(200, repaired.status_code)
-                    self.assertEqual(5, len(repaired.json()["workflows"]))
+                    self.assertEqual(original.json()["workflows"], repaired.json()["workflows"])
+                    self.assertTrue(repaired.json()["workflow_engine_passed"])
             finally:
                 reset_hermes_home_override(token)
                 sys.modules.pop(module_name, None)

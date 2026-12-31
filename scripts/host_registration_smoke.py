@@ -509,6 +509,11 @@ def _exercise(home, isolation, classified, timeline_render, rollback_rehearsal, 
         return reply
 
     _exercise_chat_switches(manager, invoke_plugin_command, dispatch_json, isolation)
+    doctor = invoke_plugin_command(command, "doctor", session_id="diagnostics-smoke")
+    assert "Session orchestration: off" in doctor and "Workflow engine: passed" in doctor, doctor
+    judge_modes = invoke_plugin_command(command, "catalog", session_id="diagnostics-smoke")
+    assert "Artifact review (artifact): Off" in judge_modes, judge_modes
+    assert not (home / "plugin-data" / "orchestra" / "state.sqlite3").exists(), "Diagnostics wrote policy state"
     _exercise_afk(manager, invoke_plugin_command, dispatch_json, isolation)
     enable_session("smoke-session")
     setup = dispatch_json({"action": "work_setup", "signals": ["project", "iterate", "multi_step"]},
@@ -559,7 +564,9 @@ def _exercise(home, isolation, classified, timeline_render, rollback_rehearsal, 
         assert load_goal(foreign) is None
         print(f"PASS native owning-chat goal create/readback ({isolation})", flush=True)
     catalog = dispatch_json({"action": "catalog"}, "smoke-session")
-    assert catalog["ok"] and len(catalog["workflows"]) == 5
+    assert catalog["ok"] and [row["id"] for row in catalog["workflows"]] == [
+        "investigate", "feature", "bugfix", "refactor", "ship", "artifact",
+    ], catalog
     held = dispatch_json({"action": "create", "workflow": "feature", "artifact": "a" * 64}, "smoke-session")
     assert "intake is pending" in held["error"], held
     enable_session("run-session")
@@ -747,7 +754,7 @@ def _exercise(home, isolation, classified, timeline_render, rollback_rehearsal, 
         # With no trusted session scope there must be no route and no debit,
         # even with a valid policy and a task that would otherwise be eligible.
         try:
-            _route_one(provider, schemas, 0, confirmed, config, context=None)
+            _route_one(provider, schemas, 0, confirmed, config)
         except DelegationRouteError as refusal:
             assert "requires trusted session context" in str(refusal), str(refusal)
         else:
@@ -755,7 +762,7 @@ def _exercise(home, isolation, classified, timeline_render, rollback_rehearsal, 
         unscoped = client.get(f"{prefix}/overview").json()
         assert all(after_intake[key] == unscoped[key] for key in ("revision", "active", "events")), unscoped
         print(f"PASS missing session scope refuses without a route or debit ({isolation})", flush=True)
-        text = _route_one(scoped_provider, schemas, 0, confirmed, config, context=None)
+        text = _route_one(scoped_provider, schemas, 0, confirmed, config)
         assert text["label"] == "text" and text["fallback_providers"] == []
         assert (text["provider"], text["model"]) == (pin["provider"], pin["model"])
         print(f"PASS tiered handoff enters exact route admission ({isolation}; no provider calls)", flush=True)
@@ -769,10 +776,10 @@ def _exercise(home, isolation, classified, timeline_render, rollback_rehearsal, 
         else:
             assert len(modifications) == 1
             image_task = modifications[0]["args"]["tasks"][0]
-        vision = _route_one(scoped_provider, schemas, 0, image_task, config, context=None)
+        vision = _route_one(scoped_provider, schemas, 0, image_task, config)
         assert vision["label"] == "vision" and vision["fallback_providers"] == []
         try:
-            _route_one(scoped_provider, schemas, 0, {**image_task, "alias": "text"}, config, context=None)
+            _route_one(scoped_provider, schemas, 0, {**image_task, "alias": "text"}, config)
         except DelegationRouteError as refusal:
             assert "no_eligible_route" in str(refusal) and "text: vision_required" in str(refusal), str(refusal)
         else:
@@ -853,7 +860,9 @@ def _check_default_route():
     config = _load_config()
     provider = get_active_provider(config)
     assert provider.name == "default" and schema_extension(config) == ({}, "")
-    route = _route_one(provider, {}, 0, {"goal": "Check the previous route"}, config, context=None)
+    # The pinned host predates the optional context keyword; its default is
+    # equivalent to context=None on hosts that accept it.
+    route = _route_one(provider, {}, 0, {"goal": "Check the previous route"}, config)
     assert route["model"] == "rollback-fixture" and "label" not in route
 
 

@@ -6,7 +6,7 @@ import os
 import re
 import sqlite3
 
-from . import afk, native_planning, workflow
+from . import afk, native_planning, review_judge, workflow
 from .host import flag_attachments, profile_state
 from .major_plan import MajorPlans, display_plan
 from .state import Refused
@@ -185,6 +185,8 @@ _COMMAND_HELP = (
     "- `/orchestra gates on|off|status|reset`: control this chat's Workflow Judge gates.\n"
     "- `/orchestra afk [status|off]`: defer questions while authorized work continues.\n"
     "- `/orchestra plan`: show the current major plan. Use `plan review VERSION` for hosted Judge consent and `plan approve VERSION` for approval.\n"
+    "- `/orchestra doctor`: check this chat, policy and workflow engine without starting a worker.\n"
+    "- `/orchestra catalog`: list workflows and their saved Judge modes.\n"
     "- `/orchestra help`: show these commands.\n"
     "Routing off does not switch the backend or cancel active workers. Gates off skips all Workflow Judge reviews, not verification or human approvals."
 )
@@ -214,8 +216,32 @@ def _session_command(verb, feature, session_id):
             "Required verification, consent, and approvals are unchanged.")
 
 
+def _read_only_command(action, session_id):
+    if action == "doctor":
+        from .host import delegation_settings
+
+        chat = _session_command("status", "orchestration", session_id)
+        workflow_result = "passed" if workflow.check_lifecycle() else "failed"
+        try:
+            slots = "supported" if delegation_settings()["session_slots"] else "unverified"
+        except (ImportError, OSError, ValueError):
+            slots = "unverified"
+        return (f"{chat}\nHost routing slots: {slots}\nWorkflow engine: {workflow_result}\n"
+                "Live worker and Judge calls: not run.")
+    try:
+        _, policy = profile_state().read_policy_snapshot()
+    except (OSError, sqlite3.Error, ValueError):
+        return "Orchestra policy is unavailable; Judge modes could not be verified."
+    labels = {"off": "Off", "on_demand": "On demand", "required": "Required"}
+    return "Saved Judge policy (chat gate may override):\n" + "\n".join(
+        f"- {row['title']} ({row['id']}): {labels[review_judge.mode(policy, row['id'])]}"
+        for row in workflow.catalog())
+
+
 def command_handler(raw_args="", *, session_id=None, session_key=None, ask_choice=None, inject_message=None):
     args = raw_args.strip().lower().split()
+    if args in (["doctor"], ["catalog"]):
+        return _read_only_command(args[0], session_id)
     if args[:1] == ["afk"]:
         try:
             mode = afk.AwayMode(profile_state().session_controls, session_id)

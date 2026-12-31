@@ -43,11 +43,11 @@ Use the exact model ID Basalt serves and a loopback endpoint with a `/v1` or roo
 
 While a Qwen4 worker is active, another Orchestra worker in the same Hermes process can use that exact Qwen4 model but cannot switch Basalt to Glimmer or Nemo. The guard also checks the delegation chain, including a Basalt parent. If the parent stops waiting, a worker that is still unwinding retains its reservation. Other processes and applications are not covered by this reservation; the status check can detect activity at dispatch but cannot stop an external client from starting work later.
 
-## Configure optional provider checks
+## Configure Local Provider Guard
 
-In **Settings** → **Provider guard**, enter the exact configured Hermes provider ID. An active guard requires a supported named provider using the lowercase `custom:` prefix. Select **Check availability** to verify reachability before launch, or **Limit distinct models** to cap the number of different exact model IDs with active workers on that provider, across aliases and sessions in this Hermes process. The cap starts at `1`. Workers using the same exact model share one model slot until the last of those workers exits. Their worker count is limited separately by the alias's **Parallel** and Hermes **Max parallel**. For example, with Basalt's model limit at `1` and `qwen4` at `Parallel=4`, four Qwen workers can run together if the session has room, but `nemo` cannot start while any Qwen worker is active. The independent Basalt residency guard still applies if the optional model limit is off or greater than `1`. With both provider switches off, you can save the provider identifier without activating the optional guard.
+In **Settings** → **Local Provider Guard**, enter the exact configured Hermes provider ID. An active guard requires a supported named provider using the lowercase `custom:` prefix. Select **Check availability** to verify reachability before launch, or **Limit distinct models** to cap the number of different exact model IDs with active workers on that provider, across aliases and sessions in this Hermes process. The cap starts at `1`. Workers using the same exact model share one model slot until the last of those workers exits. Their worker count is limited separately by the alias's **Parallel** and Hermes **Max parallel**. For example, with Basalt's model limit at `1` and `qwen4` at `Parallel=4`, four Qwen workers can run together if the session has room, but `nemo` cannot start while any Qwen worker is active. The independent Basalt residency guard still applies if the optional model limit is off or greater than `1`. With both provider switches off, you can save the provider identifier without activating the optional guard.
 
-When Hermes confirms an outage, aliases on that provider show a read-only **Offline** status. Recovery restores the saved status without editing the policy. An inconclusive observation, a blocked model swap, or a full cap does not display **Offline**. A refused launch does not debit an admission or switch to a different alias.
+With **Check availability** on, a confirmed outage shows **Offline** in Overview and Settings. If the authenticated inventory check is inconclusive, the dashboard can check the configured loopback catalog without credentials. That observation cannot authorize a worker launch. Recovery restores the saved status without editing the policy. An inconclusive observation, a blocked model swap, or a full cap does not display **Offline**. A refused launch does not debit an admission or switch to a different alias.
 
 ## Activate only after the operator approves
 
@@ -91,10 +91,24 @@ filters and cursor after a confirmed check, judge verdict, approval, archive,
 or policy save. Select **Refresh** to reread an open queue after an external
 change. Refresh does not start a queue search you haven't requested.
 
-In **Overview → Aliases and rolling admissions**, a **Headroom reopens** time
-estimates when the local rolling limit has room for one more admission. It
-assumes no new admissions after the snapshot. It is not a provider availability
-check or a reservation. If the estimate is unavailable, refresh the snapshot.
+In **Overview → Alias activity**, hover over an **Accepted** count marked
+**Full** to see when the rolling limit is estimated to have room for another
+task. The estimate assumes no new tasks after the snapshot. It is not a
+provider availability check or a reservation.
+
+Each alias has a second line with its IQ, speed and routing description. Hover
+over truncated text to see it in full. **Orchestra checks** distinguishes the
+committed policy read, simulation of the first 12 enabled worker aliases, host
+slot support, observed local-provider reachability, the workflow catalog, an
+in-memory workflow smoke test, and historical worker results. Simulation does
+not start a worker, spend an admission, authenticate provider credentials, or
+run the Judge. Use `/orchestra doctor` for the owning chat's switches.
+
+Workflow Judge, Local Provider Guard and other structured policy controls save
+automatically once valid. Finish text/number edits with Enter or blur. Required
+Judge mode is staged until at least one workflow is selected. **Save policy** is
+only in **Full policy JSON**. Save or discard an open JSON edit before using
+structured controls; an autosave never submits it.
 
 In **Overview → Workflow runs**, select **View run** to fetch the exact run. The details show its artifact digest, version, policy revision, checks, and who recorded them. **Next action from the handoff** matches the exported suggestion. If the run is verifying and no check failed or is blocked, continue in the owning Hermes session; unverified evidence doesn't require a dashboard sign-off. A failed or blocked check is shown separately. Operator evidence and readiness forms require native owner access. **Reload run** fetches a new snapshot. An older approval is historical, not a current readiness verdict. Expand **Run history** to see recent steps and artifact changes. Older events may not include a digest or may fall outside the audit window. Reload while the detail is open to compare two reads. When a changed artifact clears a check result, the comparison marks it **Reset**.
 
@@ -125,7 +139,7 @@ If Settings can't verify a save, select **Refresh to verify**. The panel checks 
 Open **Settings → Orchestra Workflow Judge**. This is independent of the Hermes `/goal` judge and never chooses subagents.
 
 1. Choose the judge and fallback from the model aliases. Either choice can be a regular alias or an alias marked **Judge Only**. That checkbox keeps the alias out of Orchestra subagent routing without disabling it as a judge.
-2. Choose **Off**, **On demand**, or **Required**. **Off** prevents model reviews for workflow runs. **On demand** runs a review only when requested; a passing verdict is not needed to proceed. **Required** blocks approval and completion until the selected workflows have a passing Judge verdict for the exact artifact. Unselected workflows remain on demand. A Judge pass does not replace owner approval or required checks. This setting is separate from `/orchestra gates`, which also controls whether major-project plans in that chat require a Judge before owner approval. Save and check the policy readback.
+2. Choose **Off**, **On demand**, or **Required**. **Off** prevents model reviews for workflow runs. **On demand** runs a review only when requested; a passing verdict is not needed to proceed. **Required** blocks approval and completion until the selected workflows have a passing Judge verdict for the exact artifact. Unselected workflows remain on demand. A Judge pass does not replace owner approval or required checks. This setting is separate from `/orchestra gates`, which also controls whether major-project plans in that chat require a Judge before owner approval. The structured controls save automatically; check the policy readback.
 3. On a native owner connection, open the run after all required checks pass and the workflow owner requests review. Choose the exact UTF-8 file in **Orchestra Workflow Judge**. Its bytes must match the stored SHA-256 digest and total no more than 24,000 bytes. The judge receives that text and check outcomes, not the session transcript. Do not send secrets.
 4. Confirm the transfer and select **Run Workflow Judge**. It tries the primary, then the fallback when unavailable, then the workflow's owning chat model if it can verify that route. It never uses the Hermes profile's default as a substitute. A negative or invalid verdict does not trigger a fallback.
 5. Verify the returned verdict and model binding in the run details. This is review evidence, not approval. If the result is unavailable or unconfirmed, reload the run before trying again.
@@ -184,7 +198,7 @@ At narrow widths, focus an **Alias**, **Provider**, or **Model** field to see it
 
 In **Settings → Model aliases**, edit aliases in place in one fixed-width table that never scrolls sideways and never wraps cell values, including at half-width portrait sizes. Its columns are **Alias**, **Provider**, **Model**, **Context**, **IQ**, **Speed**, **Parallel**, **Effort**, **Vision**, **Judge Only**, **Status**, and **Actions**; the Model box is wider than Provider, which is wider than Alias, each box fills the same width as the other boxes in its column with no per-row save buttons, and numeric value boxes hold at most three digits. Alias, Provider and Model are left-aligned; Context, IQ, Speed, Vision, Effort, Parallel and Status are centered; **Actions** is right-justified. Type the alias name, provider or model and press **Enter** or leave the field (blur) to commit it; there is no **Rename** or **Set model** save button. **Context** is read-only. It shows the window known to Hermes from the registered provider, model catalog, or an exact Hermes model setting, abbreviated to at most three significant figures with the full count on hover. `—` means Hermes has no confirmed value. The alias routing floor is not the model’s context window. **Vision** is checked and locked when Hermes reports vision support, unchecked and locked when Hermes reports no support, and editable only when the exact provider/model capability is unknown. The grey **Effort** button cycles only the exact model’s advertised or explicitly configured levels. New bindings default to an advertised thinking level when available, not `Auto`. A legacy unset effort displays `Set` when choices are known; `—` means no selection and no available choices. **IQ** and **Speed** accept plain whole numbers from 0 to 999, not percentages; **Parallel** sets the number of simultaneous workers for this alias in one Hermes session (`parallel`; `0` adds no alias-specific limit). **Status** is a compact fit-content button that toggles between green `enabled` and dark `disabled`: legacy `availability: manual` aliases display disabled and are cleared to configured when toggled. The square **↑**, **↓**, and red **×** actions reorder or remove a row; the empty **Add alias** row at the bottom creates a disabled route. In **Alias descriptions**, each alias sits beside an equal-width editor that explains when the main model should use it.
 
-You do not assign aliases to roles. When routing is enabled, the main model receives the enabled, configured aliases with their descriptions and IQ/speed numbers in the `alias` task parameter and chooses one per task, like choosing a skill. If you turn routing on before switching **Status** to enabled for at least one alias, Settings warns that the policy has no usable alias. These settings don't prove provider credentials or runtime availability. No fallback is tried for a model-chosen alias. Alias table edits auto-save and verify readback without a separate table save button or a banner shifting the table. Save status occupies a fixed line in **Review and save**. Open **Review draft changes** or **Open saved revisions** to inspect the separate summaries without the page reflowing during a save. **Save policy** writes other draft controls against the displayed revision and confirms readback. Keep the global routing switch off while setting up. **Full policy JSON** under **Review and save** can still edit legacy `roles` chains and compatibility fields for automation.
+You do not assign aliases to roles. When routing is enabled, the main model receives the enabled, configured aliases with their descriptions and IQ/speed numbers in the `alias` task parameter and chooses one per task, like choosing a skill. If you turn routing on before switching **Status** to enabled for at least one alias, Settings warns that the policy has no usable alias. These settings don't prove provider credentials or runtime availability. No fallback is tried for a model-chosen alias. Alias table edits auto-save and verify readback without a separate table save button or a banner shifting the table. Save status occupies a fixed line in **Review and save**. Open **Review draft changes** or **Open saved revisions** to inspect the separate summaries without the page reflowing during a save. **Save policy** explicitly submits raw edits in **Full policy JSON** against the displayed revision and confirms readback. The JSON can still edit legacy `roles` chains and compatibility fields for automation. The older policy routing field is preserved for compatibility; use `/orchestra routing off` in the owning chat to pause new worker routing there.
 
 When a model's context is missing from the Hermes catalog, verify the limit for that exact route with the provider before adding a Hermes `model_overrides.<provider>.<model>.context_window` entry. Use the exact provider selector (including `custom:` if that is what the alias uses). Refresh Orchestra Settings and check the full token count on hover. A catalog refresh does not save or reorder the policy.
 
@@ -258,9 +272,12 @@ tool-action gate or certify that the worker executed it in order.
 
 ### Route simulation
 
-**Overview → Aliases and rolling admissions** reports admitted count, remaining
-allowance when a ceiling is set, and the rolling window. These are admissions
-in that window, not provider usage; an unavailable count is labeled, not zero.
+**Overview → Alias activity** counts tasks Orchestra allowed for each alias in
+its rolling window. **Accepted** shows the count alone when there is no limit,
+or the count and limit (for example, `2 / 5`). Hover for the window and
+remaining allowance. These counts are not provider usage or successful runs.
+A dash means the count is unavailable, not zero. **Outcomes** summarizes the
+tracked worker results retained in the local audit log.
 
 Settings lists unsaved control, alias-field, and role-order changes above the
 form. Reviewing that list does not save or validate every possible policy.
@@ -381,6 +398,8 @@ Use `/orchestra` for the controls in this chat:
 | `/orchestra on`, `/orchestra off`, `/orchestra reset` | Enables or pauses the structured workflow in this chat without changing routing. Reset returns to off. |
 | `/orchestra routing on`, `/orchestra routing off`, `/orchestra routing reset`, `/orchestra routing status` | Enables or pauses new Orchestra routing for this chat only. Reset returns to on. |
 | `/orchestra gates on`, `/orchestra gates off`, `/orchestra gates reset`, `/orchestra gates status` | Controls this chat's Workflow Judge reviews independently of routing. |
+| `/orchestra doctor` | Read chat controls and policy; exercise the local workflow engine without starting a worker or Judge or writing state. |
+| `/orchestra catalog` | List supported workflows and their saved Judge modes. A chat's gate can override those modes. |
 | `/orchestra afk`, `/orchestra afk status`, `/orchestra afk off` | Starts away mode, reports the deferred count, or ends away mode and returns the queue in this chat. |
 | `/orchestra plan` | Shows the exact active major-project plan, version, Judge result if applicable, and next step. |
 | `/orchestra plan review VERSION` | Runs the plan Judge using in-chat disclosure consent when the tool cannot present it (for example, hosted plugin isolation). This is not plan approval. |
